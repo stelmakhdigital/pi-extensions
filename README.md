@@ -23,7 +23,7 @@
 | [sandbox](extensions/sandbox/) | Пер-командная изоляция bash (bwrap / sandbox-exec), fail-closed | `/sandbox status\|on <dev\|untrusted\|vm\|off>\|test\|forget`, `--sandbox-level`, файл `.sandbox` в проекте |
 | [gen-speed](extensions/gen-speed/) | Бейдж скорости генерации и TTFT | всегда включено |
 | [todo](extensions/todo/) | Живой чек-лист сессии: инструмент `todo` + виджет над редактором | `/todos`, `shift+ctrl+o` |
-| [edit-check](extensions/edit-check/) | typecheck/линт в конце прогона, ошибки — обратно модели | `/edit-check` (проверить сейчас), `/edit-check off`, `.edit-check.json` |
+| [edit-check](extensions/edit-check/) | Проверка в конце прогона, ошибки — обратно модели. Команда: `.edit-check.json` → npm `typecheck`/… → `tsc --noEmit` → `go vet ./...` (по `go.mod`) → `ruff check .` (по `pyproject.toml`/`requirements.txt`); бинарь ищется в PATH, ничего не ставится | `/edit-check` (проверить сейчас), `/edit-check off`, `.edit-check.json` |
 
 Порядок строк — порядок загрузки, он значим (см. [Порядок загрузок](#порядок-загрузок)).
 Подробности — в README каждого расширения (ссылка в таблице) и в разделах ниже.
