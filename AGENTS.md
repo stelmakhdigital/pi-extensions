@@ -29,11 +29,12 @@
 - Статус-иконка в футер: `ctx.ui.setStatus(" <name>", text)` — **ключ с пробелом в начале** (сортировка/обрезка футера). Выкл-бейдж: `theme.bg("toolErrorBg", theme.bold(theme.fg("error", " ⚠ XX OFF ")))`; сброс: `setStatus(key, undefined)`.
 - Toggle-состояние guard-расширений (bash-guard/dir-guard/text-guard/injection-guard) — персистентно: `extensions/guard-state.ts` → `<agentDir>/guard-state.json` (переживает /reload и перезапуск; в субагентах файл не читается — fail-safe).
 - Общее состояние вне factory — модуль-синглтон (`extensions/yolo-mode.ts`, `extensions/untrusted.ts`, `extensions/sandbox-state.ts`): export-функции + подписчики, состояние в переменных модуля. Так guard'ы видят режим друг друга, не импортируя чужой index.ts.
-- Клавиши расширений (`pi.registerShortcut`): alt+буква приходит как ESC+буква почти в любом
-  терминале, а `shift+ctrl+...` — только при CSI-u (kitty protocol, tmux `extended-keys on`),
-  иначе клавиша молча не работает и остаётся лишь слэш-команда. Внутри pi extension-шорткаты
-  проверяются раньше редакторных биндингов, так что свободные alt+буквы безопасны
-  (`ctrl+o`/`ctrl+t`/`ctrl+p` и т.п. заняты pi — регистрация даёт warning и Skipping).
+- Клавиши расширений (`pi.registerShortcut`): занятые pi ключи (`ctrl+o` = app.tools.expand,
+  `ctrl+t`, `ctrl+p`, …) не трогать — регистрация даёт warning и Skipping. `shift+ctrl+...`
+  различаются только при CSI-u (kitty protocol, tmux `extended-keys on`, приходит как
+  `ESC[111;6u` для Ctrl+Shift+O); без CSI-u клавиша молча не работает, и остаётся слэш-команда —
+  проверять матчем `matchesKey("\x1b[111;6u", "shift+ctrl+o")`, а не наугад. Alt+буквы здесь
+  сознательно не используются: у todo ключ один — `shift+ctrl+o` (Ctrl + заглавная O).
 - Попапы (`ctx.ui.custom`) ограничивают высоту терминалом сами: pi-tui inline-компонент
   не обрезает, и попап длиннее терминала теряет нижние строки (варианты без возможности
   выбрать). Общее окно строк и `termRows(tui)` — `extensions/scroll-window.ts`; кэш строк

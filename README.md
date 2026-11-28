@@ -22,7 +22,7 @@
 | [subagents](extensions/subagents/) | Асинхронные подагенты в tmux со стиром результата, resume и interrupt | `/spawn`, `/subagents`, `/iterate`, `/plan`, `--subagents-disabled` (нужен tmux) |
 | [sandbox](extensions/sandbox/) | Пер-командная изоляция bash (bwrap / sandbox-exec), fail-closed | `/sandbox status\|on <dev\|untrusted\|vm\|off>\|test\|forget`, `--sandbox-level`, файл `.sandbox` в проекте |
 | [gen-speed](extensions/gen-speed/) | Бейдж скорости генерации и TTFT | всегда включено |
-| [todo](extensions/todo/) | Живой чек-лист сессии: инструмент `todo` + виджет над редактором | `/todos`, `alt+t` |
+| [todo](extensions/todo/) | Живой чек-лист сессии: инструмент `todo` + виджет над редактором | `/todos`, `shift+ctrl+o` |
 | [edit-check](extensions/edit-check/) | typecheck/линт в конце прогона, ошибки — обратно модели | `/edit-check` (проверить сейчас), `/edit-check off`, `.edit-check.json` |
 
 Порядок строк — порядок загрузки, он значим (см. [Порядок загрузок](#порядок-загрузок)).
