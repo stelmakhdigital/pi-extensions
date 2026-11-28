@@ -29,6 +29,15 @@
 - Статус-иконка в футер: `ctx.ui.setStatus(" <name>", text)` — **ключ с пробелом в начале** (сортировка/обрезка футера). Выкл-бейдж: `theme.bg("toolErrorBg", theme.bold(theme.fg("error", " ⚠ XX OFF ")))`; сброс: `setStatus(key, undefined)`.
 - Toggle-состояние guard-расширений (bash-guard/dir-guard/text-guard/injection-guard) — персистентно: `extensions/guard-state.ts` → `<agentDir>/guard-state.json` (переживает /reload и перезапуск; в субагентах файл не читается — fail-safe).
 - Общее состояние вне factory — модуль-синглтон (`extensions/yolo-mode.ts`, `extensions/untrusted.ts`, `extensions/sandbox-state.ts`): export-функции + подписчики, состояние в переменных модуля. Так guard'ы видят режим друг друга, не импортируя чужой index.ts.
+- Клавиши расширений (`pi.registerShortcut`): alt+буква приходит как ESC+буква почти в любом
+  терминале, а `shift+ctrl+...` — только при CSI-u (kitty protocol, tmux `extended-keys on`),
+  иначе клавиша молча не работает и остаётся лишь слэш-команда. Внутри pi extension-шорткаты
+  проверяются раньше редакторных биндингов, так что свободные alt+буквы безопасны
+  (`ctrl+o`/`ctrl+t`/`ctrl+p` и т.п. заняты pi — регистрация даёт warning и Skipping).
+- Попапы (`ctx.ui.custom`) ограничивают высоту терминалом сами: pi-tui inline-компонент
+  не обрезает, и попап длиннее терминала теряет нижние строки (варианты без возможности
+  выбрать). Общее окно строк и `termRows(tui)` — `extensions/scroll-window.ts`; кэш строк
+  попапа ключится и по строкам, не только по ширине.
 - Порядок `pi.extensions` значим (цепочка хендлеров идёт по нему): `yolo` первым (`project_trust` до sandbox), `dir-guard` до `bash-guard` (жёсткая граница путей раньше, чем пользователь уже подтвердил команду), `sandbox` последним из меняющих `input.command` (guard'ы разбирают сырую команду, не обёртку bwrap), `edit-check` последним. Force-include `+path` в фильтрах дописывает файл в конец и порядок ломает.
 - Sandbox мутирует команду после guard'ов, поэтому `bash-guard` узнаёт об изоляции не по тексту команды, а через предикат `registerSandboxProbe`/`sandboxIsolates` (`extensions/sandbox-state.ts`): изолированную команду не спрашивает, «пол» держит, сбой предиката = спрашивать.
 - Изменение результата инструмента: `pi.on("tool_result", ...)` возвращает `{ content }` (хендлеры цепочкой, порядок = порядок загрузки в `package.json`). Список путей учётных данных — один на dir-guard и injection-guard: `extensions/secret-paths.ts`.

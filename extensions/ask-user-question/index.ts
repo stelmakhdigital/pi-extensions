@@ -9,6 +9,7 @@ import {
 	wrapTextWithAnsi,
 } from "@earendil-works/pi-tui";
 import { Type } from "typebox";
+import { termRows, windowBySizes } from "../scroll-window.ts";
 
 interface AskOption {
 	label: string;
@@ -122,6 +123,44 @@ function addWrapped(lines: string[], text: string, width: number, indent = ""): 
 	for (const line of wrapTextWithAnsi(text, contentWidth)) {
 		lines.push(truncateToWidth(`${indent}${line}`, width));
 	}
+}
+
+/** Строки, которые pi занимает под виджеты, статус и футер — их в бюджет не пускаем. */
+const RESERVED_ROWS = 4;
+/** Минимум строк под список после подрезки шапки: вариант + две подсказки прокрутки. */
+const MIN_LIST_ROWS = 3;
+
+/** Шаг PgUp/PgDn в списке вариантов. */
+const LIST_PAGE = 5;
+
+/**
+ * Если шапка (вопрос + контекст) не оставляет места списку — режем её до вопроса:
+ * список важнее описания, полный вопрос всё равно остаётся в логе чата.
+ */
+function clampHeader(lines: string[], rows: number, tailRows: number, keepRows: number, dim: (s: string) => string): void {
+	const max = Math.max(keepRows, rows - tailRows - RESERVED_ROWS - MIN_LIST_ROWS);
+	if (max < 1 || lines.length <= max) return;
+	lines.length = max;
+	lines[max - 1] = dim("  …");
+}
+
+/**
+ * Окно вариантов, влезающее в `budget` строк (подсказки «↑/↓ ещё N» — внутри
+ * бюджета). Без этого попап длиннее терминала обрезался снизу: часть вариантов
+ * нельзя было ни увидеть, ни выбрать.
+ */
+function pushWindow(lines: string[], items: string[][], focus: number, budget: number, dim: (s: string) => string): void {
+	const sizes = items.map((item) => item.length);
+	const total = sizes.reduce((a, b) => a + b, 0);
+	const win = windowBySizes(sizes, Math.max(1, total > budget ? budget - 2 : budget), focus);
+	if (win.start > 0) lines.push(dim(`  ↑ ещё ${win.start}`));
+	let left = budget;
+	for (let i = win.start; i <= win.end && left > 0; i++) {
+		lines.push(...items[i].slice(0, left));
+		left -= Math.min(items[i].length, left);
+	}
+	const below = items.length - win.end - 1;
+	if (below > 0) lines.push(dim(`  ↓ ещё ${below}`));
 }
 
 function formatAnswerForModel(answer: AskAnswer): string {
@@ -241,6 +280,7 @@ async function askSingleChoice(
 		let editMode = false;
 		let cachedLines: string[] | undefined;
 		let cachedWidth = -1;
+		let cachedRows = -1;
 		const editor = new Editor(tui, createEditorTheme(theme));
 
 		editor.onSubmit = (value) => {
@@ -252,6 +292,11 @@ async function askSingleChoice(
 		function refresh() {
 			cachedLines = undefined;
 			tui.requestRender();
+		}
+
+		function step(delta: number) {
+			optionIndex = Math.min(Math.max(optionIndex + delta, 0), allOptions.length - 1);
+			refresh();
 		}
 
 		function handleInput(data: string) {
@@ -267,15 +312,17 @@ async function askSingleChoice(
 				return;
 			}
 
-			if (matchesKey(data, Key.up)) {
-				optionIndex = Math.max(0, optionIndex - 1);
-				refresh();
-				return;
+			if (matchesKey(data, Key.up)) return step(-1);
+			if (matchesKey(data, Key.down)) return step(1);
+			if (matchesKey(data, Key.pageUp)) return step(-LIST_PAGE);
+			if (matchesKey(data, Key.pageDown)) return step(LIST_PAGE);
+			if (matchesKey(data, Key.home)) {
+				optionIndex = 0;
+				return refresh();
 			}
-			if (matchesKey(data, Key.down)) {
-				optionIndex = Math.min(allOptions.length - 1, optionIndex + 1);
-				refresh();
-				return;
+			if (matchesKey(data, Key.end)) {
+				optionIndex = allOptions.length - 1;
+				return refresh();
 			}
 			if (matchesKey(data, Key.enter)) {
 				const selected = allOptions[optionIndex];
@@ -299,51 +346,58 @@ async function askSingleChoice(
 		}
 
 		function render(width: number): string[] {
-			// Кэш ОБЯЗАН быть ключен по ширине: pi-tui вызывает requestRender(), но НЕ
+			// Кэш ОБЯЗАН быть ключен по размеру: pi-tui вызывает requestRender(), но НЕ
 			// invalidate() при смене размера терминала, поэтому render() может быть
 			// вызван повторно с новой шириной. Устаревшие строки большей ширины
 			// срабатывают защиту TUI по ширине и роняют процесс.
-			if (cachedLines && cachedWidth === width) return cachedLines;
+			const rows = termRows(tui);
+			if (cachedLines && cachedWidth === width && cachedRows === rows) return cachedLines;
 
 			const lines: string[] = [];
 			const add = (text: string) => lines.push(truncateToWidth(text, width));
 
 			add(theme.fg("accent", "─".repeat(width)));
 			addWrapped(lines, theme.fg("text", ` ${question}`), width);
+			// ниже строки вопроса не режем — сам вопрос терять нельзя
+			const keepRows = lines.length + 1;
 			if (context) {
 				lines.push("");
 				addWrapped(lines, theme.fg("muted", ` ${context}`), width);
 			}
 			lines.push("");
 
-			for (let i = 0; i < allOptions.length; i++) {
-				const option = allOptions[i];
+			const items = allOptions.map((option, i) => {
+				const item: string[] = [];
 				const selected = i === optionIndex;
 				const prefix = selected ? theme.fg("accent", "> ") : "  ";
 				const label = option.isOther ? option.label : `${option.index}. ${option.label}`;
 				const styled = selected ? theme.fg("accent", label) : theme.fg("text", label);
-				add(`${prefix}${styled}`);
-				if (option.description) {
-					addWrapped(lines, theme.fg("muted", option.description), width, "     ");
-				}
-			}
+				item.push(truncateToWidth(`${prefix}${styled}`, width));
+				if (option.description) addWrapped(item, theme.fg("muted", option.description), width, "     ");
+				return item;
+			});
 
+			const tail: string[] = [""];
 			if (editMode) {
-				lines.push("");
-				add(theme.fg("muted", " Введите свой ответ:"));
+				tail.push(truncateToWidth(theme.fg("muted", " Введите свой ответ:"), width));
 				for (const line of editor.render(Math.max(1, width - 2))) {
-					add(` ${line}`);
+					tail.push(truncateToWidth(` ${line}`, width));
 				}
-				lines.push("");
-				add(theme.fg("dim", " Enter отправить • Esc вернуться"));
+				tail.push("");
+				tail.push(truncateToWidth(theme.fg("dim", " Enter отправить • Esc вернуться"), width));
 			} else {
-				lines.push("");
-				add(theme.fg("dim", " ↑↓ навигация • Enter выбрать • Esc отмена"));
+				tail.push(truncateToWidth(theme.fg("dim", " ↑↓ PgUp PgDn Home End • Enter выбрать • Esc отмена"), width));
 			}
+			tail.push(truncateToWidth(theme.fg("accent", "─".repeat(width)), width));
 
-			add(theme.fg("accent", "─".repeat(width)));
+			clampHeader(lines, rows, tail.length, keepRows, (s) => theme.fg("dim", s));
+			pushWindow(lines, items, optionIndex, Math.max(1, rows - lines.length - tail.length - RESERVED_ROWS), (s) =>
+				theme.fg("dim", s),
+			);
+			lines.push(...tail);
 			cachedLines = lines;
 			cachedWidth = width;
+			cachedRows = rows;
 			return lines;
 		}
 
@@ -351,6 +405,7 @@ async function askSingleChoice(
 			render,
 			invalidate: () => {
 				cachedLines = undefined;
+				cachedRows = -1;
 			},
 			handleInput,
 		};
@@ -370,17 +425,20 @@ async function askMultiChoice(
 		index: index + 1,
 	}));
 	const submitItem: DisplayOption = { id: "submit", label: "Отправить", value: "__submit__", isSubmit: true };
-	const allItems: DisplayOption[] = [
+	// «Отправить» вне окна прокрутки и всегда рисуется снизу: иначе в коротком
+	// терминале пункт, которым завершают мультивыбор, оказывался за обрезкой.
+	const listItems: DisplayOption[] = [
 		...choiceItems,
 		{ id: "other", label: otherLabel, value: "__other__", isOther: true },
-		submitItem,
 	];
+	const allItems: DisplayOption[] = [...listItems, submitItem];
 
 	return ctx.ui.custom<AskAnswer[] | null>((tui: any, theme: any, _kb: any, done: (result: AskAnswer[] | null) => void) => {
 		let optionIndex = 0;
 		let editMode = false;
 		let cachedLines: string[] | undefined;
 		let cachedWidth = -1;
+		let cachedRows = -1;
 		const selected = new Map<string, AskAnswer>();
 		const editor = new Editor(tui, createEditorTheme(theme));
 
@@ -411,6 +469,11 @@ async function askMultiChoice(
 			refresh();
 		}
 
+		function step(delta: number) {
+			optionIndex = Math.min(Math.max(optionIndex + delta, 0), allItems.length - 1);
+			refresh();
+		}
+
 		function handleInput(data: string) {
 			if (editMode) {
 				if (matchesKey(data, Key.escape)) {
@@ -424,15 +487,17 @@ async function askMultiChoice(
 				return;
 			}
 
-			if (matchesKey(data, Key.up)) {
-				optionIndex = Math.max(0, optionIndex - 1);
-				refresh();
-				return;
+			if (matchesKey(data, Key.up)) return step(-1);
+			if (matchesKey(data, Key.down)) return step(1);
+			if (matchesKey(data, Key.pageUp)) return step(-LIST_PAGE);
+			if (matchesKey(data, Key.pageDown)) return step(LIST_PAGE);
+			if (matchesKey(data, Key.home)) {
+				optionIndex = 0;
+				return refresh();
 			}
-			if (matchesKey(data, Key.down)) {
-				optionIndex = Math.min(allItems.length - 1, optionIndex + 1);
-				refresh();
-				return;
+			if (matchesKey(data, Key.end)) {
+				optionIndex = allItems.length - 1;
+				return refresh();
 			}
 
 			const current = allItems[optionIndex];
@@ -480,32 +545,26 @@ async function askMultiChoice(
 			// invalidate() при смене размера терминала, поэтому render() может быть
 			// вызван повторно с новой шириной. Устаревшие строки большей ширины
 			// срабатывают защиту TUI по ширине и роняют процесс.
-			if (cachedLines && cachedWidth === width) return cachedLines;
+			const avail = termRows(tui);
+			if (cachedLines && cachedWidth === width && cachedRows === avail) return cachedLines;
 
 			const lines: string[] = [];
 			const add = (text: string) => lines.push(truncateToWidth(text, width));
 
 			add(theme.fg("accent", "─".repeat(width)));
 			addWrapped(lines, theme.fg("text", ` ${question}`), width);
+			// ниже строки вопроса не режем — сам вопрос терять нельзя
+			const keepRows = lines.length + 1;
 			if (context) {
 				lines.push("");
 				addWrapped(lines, theme.fg("muted", ` ${context}`), width);
 			}
 			lines.push("");
 
-			for (let i = 0; i < allItems.length; i++) {
-				const item = allItems[i];
+			const items = listItems.map((item, i) => {
+				const rows: string[] = [];
 				const isFocused = i === optionIndex;
 				const prefix = isFocused ? theme.fg("accent", "> ") : "  ";
-
-				if (item.isSubmit) {
-					const label = selected.size > 0 ? `✓ ${item.label} (выбрано: ${selected.size})` : `○ ${item.label}`;
-					const styled = isFocused
-						? theme.fg("accent", label)
-						: theme.fg(selected.size > 0 ? "success" : "dim", label);
-					add(`${prefix}${styled}`);
-					continue;
-				}
 
 				if (item.isOther) {
 					const other = selected.get("other");
@@ -514,8 +573,8 @@ async function askMultiChoice(
 					const styled = isFocused
 						? theme.fg("accent", `${marker} ${item.label}${suffix}`)
 						: theme.fg(other ? "success" : "text", `${marker} ${item.label}${suffix}`);
-					add(`${prefix}${styled}`);
-					continue;
+					rows.push(truncateToWidth(`${prefix}${styled}`, width));
+					return rows;
 				}
 
 				const checked = selected.has(item.id);
@@ -524,31 +583,44 @@ async function askMultiChoice(
 				const styled = isFocused
 					? theme.fg("accent", label)
 					: theme.fg(checked ? "success" : "text", label);
-				add(`${prefix}${styled}`);
-				if (item.description) {
-					addWrapped(lines, theme.fg("muted", item.description), width, "     ");
-				}
-			}
+				rows.push(truncateToWidth(`${prefix}${styled}`, width));
+				if (item.description) addWrapped(rows, theme.fg("muted", item.description), width, "     ");
+				return rows;
+			});
 
+			const submitFocused = optionIndex >= listItems.length;
+			const submitLabel = selected.size > 0 ? `✓ ${submitItem.label} (выбрано: ${selected.size})` : `○ ${submitItem.label}`;
+			const tail: string[] = [
+				"",
+				truncateToWidth(
+					submitFocused
+						? `${theme.fg("accent", "> ")}${theme.fg("accent", submitLabel)}`
+						: `  ${theme.fg(selected.size > 0 ? "success" : "dim", submitLabel)}`,
+					width,
+				),
+			];
 			if (editMode) {
-				lines.push("");
-				add(theme.fg("muted", " Введите свой ответ:"));
+				tail.push(truncateToWidth(theme.fg("muted", " Введите свой ответ:"), width));
 				for (const line of editor.render(Math.max(1, width - 2))) {
-					add(` ${line}`);
+					tail.push(truncateToWidth(` ${line}`, width));
 				}
-				lines.push("");
-				add(theme.fg("dim", " Enter сохранить • Esc вернуться"));
+				tail.push("");
+				tail.push(truncateToWidth(theme.fg("dim", " Enter сохранить • Esc вернуться"), width));
 			} else {
-				lines.push("");
 				if (selected.size === 0) {
-					add(theme.fg("warning", " Выберите хотя бы один вариант перед отправкой."));
+					tail.push(truncateToWidth(theme.fg("warning", " Выберите хотя бы один вариант перед отправкой."), width));
 				}
-				add(theme.fg("dim", " ↑↓ навигация • Space вкл/выкл • Enter редактировать/отправить • Esc отмена"));
+				tail.push(truncateToWidth(theme.fg("dim", " ↑↓ PgUp PgDn Home End • Space вкл/выкл • Enter отправить • Esc отмена"), width));
 			}
 
-			add(theme.fg("accent", "─".repeat(width)));
+			clampHeader(lines, avail, tail.length, keepRows, (s) => theme.fg("dim", s));
+			pushWindow(lines, items, Math.min(optionIndex, items.length - 1), Math.max(1, avail - lines.length - tail.length - RESERVED_ROWS), (s) =>
+				theme.fg("dim", s),
+			);
+			lines.push(...tail, truncateToWidth(theme.fg("accent", "─".repeat(width)), width));
 			cachedLines = lines;
 			cachedWidth = width;
+			cachedRows = avail;
 			return lines;
 		}
 
@@ -556,6 +628,7 @@ async function askMultiChoice(
 			render,
 			invalidate: () => {
 				cachedLines = undefined;
+				cachedRows = -1;
 			},
 			handleInput,
 		};

@@ -22,7 +22,7 @@
 | [subagents](extensions/subagents/) | Асинхронные подагенты в tmux со стиром результата, resume и interrupt | `/spawn`, `/subagents`, `/iterate`, `/plan`, `--subagents-disabled` (нужен tmux) |
 | [sandbox](extensions/sandbox/) | Пер-командная изоляция bash (bwrap / sandbox-exec), fail-closed | `/sandbox status\|on <dev\|untrusted\|vm\|off>\|test\|forget`, `--sandbox-level`, файл `.sandbox` в проекте |
 | [gen-speed](extensions/gen-speed/) | Бейдж скорости генерации и TTFT | всегда включено |
-| [todo](extensions/todo/) | Живой чек-лист сессии: инструмент `todo` + виджет над редактором | `/todos`, `shift+ctrl+o` |
+| [todo](extensions/todo/) | Живой чек-лист сессии: инструмент `todo` + виджет над редактором | `/todos`, `alt+t` |
 | [edit-check](extensions/edit-check/) | typecheck/линт в конце прогона, ошибки — обратно модели | `/edit-check` (проверить сейчас), `/edit-check off`, `.edit-check.json` |
 
 Порядок строк — порядок загрузки, он значим (см. [Порядок загрузок](#порядок-загрузок)).
@@ -510,6 +510,7 @@ extensions/
   paths.ts                    # canonical / resolvePath (realpath с шагом вверх)
   untrusted.ts                # «окно недоверия»: флаг внешнего контента в контексте
   sandbox-state.ts            # мост sandbox -> bash-guard: «будет ли команда изолирована»
+  scroll-window.ts            # доступная высота терминала + окно строк для попапов
   yolo/
     index.ts                  # флаг --yolo, команда /yolo, авто-доверие проекту, бейдж
   prompt-snippets/
@@ -534,7 +535,7 @@ extensions/
   gen-speed/
     index.ts                  # бейдж скорости генерации токенов + TTFT (ctx.ui.setStatus)
   todo/
-    index.ts                  # инструмент todo + виджет/оверлей списка задач
+    index.ts                  # инструмент todo + однострочный виджет и прокручиваемый оверлей
   edit-check/
     index.ts                  # typecheck/lint в конце прогона, ошибки — модели
   subagents/

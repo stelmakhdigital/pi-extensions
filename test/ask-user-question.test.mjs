@@ -145,5 +145,58 @@ await check("withAbort: abort во время ожидания даёт undefine
 	if ((await p) !== undefined) throw new Error("abort не заверши undefined");
 });
 
+// --- попап в коротком терминале: список должен прокручиваться, а не обрезаться ---
+
+const KEYS = { up: "\x1b[A", down: "\x1b[B", end: "\x1b[F", home: "\x1b[H", pageDown: "\x1b[6~" };
+
+/** ctx, который отдаёт компонент наружу: его можно рендерить и «нажимать» клавиши. */
+function makePopupCtx(rows) {
+	const ctx = makeCtx();
+	ctx.ui.custom = (factory) =>
+		new Promise((resolve) => {
+			ctx.popup = factory({ terminal: { rows, columns: 60 }, requestRender() {} }, theme, null, (r) => resolve(r));
+			ctx.close = () => resolve(null); // освободить общий UI-мьютекс до следующего попапа
+		});
+	return ctx;
+}
+const popupLines = (ctx, width = 60) => ctx.popup.render(width).join("\n");
+const settle = () => new Promise((r) => setImmediate(r));
+const MANY = { question: "Выбери вариант", options: Array.from({ length: 8 }, (_, i) => ({ label: "вар" + (i + 1) })) };
+
+await check("один вариант в коротком окне: попап влезает в терминал, хвост прокручивается", async () => {
+	const rows = 12;
+	const ctx = makePopupCtx(rows);
+	void pi.tool.execute("p1", MANY, undefined, undefined, ctx);
+	await settle();
+	let text = popupLines(ctx);
+	if (ctx.popup.render(60).length > rows) throw new Error("попап выше терминала: " + ctx.popup.render(60).length);
+	if (!/вар1/.test(text) || /вар8/.test(text)) throw new Error("стартовое окно: " + text);
+	if (!/↓ ещё \d+/.test(text)) throw new Error("нет подсказки прокрутки: " + text);
+	ctx.popup.handleInput(KEYS.end);
+	text = popupLines(ctx);
+	if (!/вар8|Другое/.test(text)) throw new Error("End не докрутил до хвоста: " + text);
+	if (!/↑ ещё \d+/.test(text)) throw new Error("нет подсказки «выше»: " + text);
+	ctx.popup.handleInput(KEYS.home);
+	if (!/вар1/.test(popupLines(ctx))) throw new Error("Home не вернулся: " + popupLines(ctx));
+	ctx.close();
+	await settle();
+	await settle();
+});
+
+await check("мультивыбор в коротком окне: «Отправить» всегда видно, список крутится", async () => {
+	const rows = 12;
+	const ctx = makePopupCtx(rows);
+	void pi.tool.execute("p2", { ...MANY, multiSelect: true }, undefined, undefined, ctx);
+	await settle();
+	for (const input of [KEYS.down, KEYS.pageDown, KEYS.home, KEYS.end]) {
+		const text = popupLines(ctx);
+		if (ctx.popup.render(60).length > rows) throw new Error("попап выше терминала: " + ctx.popup.render(60).length);
+		if (!/Отправить/.test(text)) throw new Error("пункта «Отправить» нет: " + text);
+		ctx.popup.handleInput(input);
+	}
+	if (!/> .*Отправить/.test(popupLines(ctx))) throw new Error("End не навёл на «Отправить»: " + popupLines(ctx));
+	ctx.close();
+});
+
 console.log(results.join("\n"));
 if (results.some((r) => r.startsWith("FAIL"))) process.exit(1);
