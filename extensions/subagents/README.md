@@ -90,7 +90,9 @@
 7. v3: если автономный агент завершает ход **без текстового ответа**, вместо пустой
    карточки родитель получает ping («завершился без финального ответа») — возобновите
    через `resume_agent` с просьбой дать отчёт; карточка done без summary также
-   помечена явно (noSummary + подсказка resume_agent).
+   помечена явно (noSummary + подсказка resume_agent). Автономным детям по умолчанию
+   дописывается подсказка FINAL_REPORT (писать отчёт текстом в том же ходе, где
+   завершаешь) — иначе модель часто закрывает ход только вызовом `agent_done`.
 
 ## Режимы сессии
 
@@ -114,7 +116,7 @@ tools: read, bash
 skills: some-skill
 session-mode: lineage-only   # standalone | lineage | fork
 auto-exit: true              # самозакрытие после хода; ручной ввод отключает; дефолт при отсутствии дефа — true
-interactive: false           # по умолчанию ¬auto-exit; интерактивным агентам дописывается completion-протокол (обязательный agent_done/agent_ping)
+interactive: false           # по умолчанию ¬auto-exit; интерактивным агентам дописывается completion-протокол (обязательный agent_done/agent_ping), автономным — FINAL_REPORT (текстовый отчёт в последнем ходе)
 cwd: subdir                  # rel к проекту или abs
 deny-tools: edit, write      # добавляется к --exclude-tools (запрет конкретных тулзов)
 spawning: false              # true = агенту разрешён рекурсивный спавн

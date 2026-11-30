@@ -65,6 +65,17 @@ const COMPLETION_PROTOCOL_PROMPT =
 	"If you are blocked on a decision or missing information, call the agent_ping tool with a message describing what you need. " +
 	"Do not end a turn expecting the task to be picked up later — call one of these tools when done or blocked.";
 
+/**
+ * Same for auto-exit children: they close on their own after the final turn, and
+ * the parent gets the last assistant message. Without this the model often ends
+ * the turn with a tool call only (agent_done counts) — the parent then receives
+ * an empty summary and has to resume the session to ask for a report.
+ */
+const FINAL_REPORT_PROMPT =
+	"FINAL REPORT: you run as a sub-agent — your last assistant message is the result delivered to the parent agent. " +
+	"Write a short text report (what was done, what was verified, what is left) in the same turn you finish, before any final tool call. " +
+	"A final turn that is only a tool call delivers nothing.";
+
 /** Default system prompt for /iterate without an explicit agent definition. */
 const ITERATE_PROMPT =
 	"You are an iteration sub-agent running in a FORKED copy of the parent session: the full parent conversation is your context. " +
@@ -744,7 +755,7 @@ export async function spawnAgentInternal(params: SpawnParams, pi: ExtensionAPI):
 	r.surface = surface;
 
 	let systemPromptFile: string | undefined;
-	const systemPrompt = [def?.body || params.systemPrompt, autoExit ? undefined : COMPLETION_PROTOCOL_PROMPT]
+	const systemPrompt = [def?.body || params.systemPrompt, autoExit ? FINAL_REPORT_PROMPT : COMPLETION_PROTOCOL_PROMPT]
 		.filter(Boolean)
 		.join("\n\n");
 	if (systemPrompt) {
