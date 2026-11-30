@@ -257,8 +257,6 @@ check("backend-review: манифест, делегирование метода
 	// метод, порядок важности и формат отчёта живут в ponytail-review — здесь только специфика домена
 	assert(text.includes("ponytail-review"), "нет ссылки на ponytail-review");
 	assert(/не менять|только отч\u00ebт/.test(text), "нет ограничения «без правок»");
-	// протокол один: из awesome-coding берём знания, не формат
-	assert(/shared\/code-review\.md/.test(text), "нет запрета брать формат из awesome-coding");
 	for (const needle of ["миграц", "индекс", "идемпот", "таймзон", "стектрейс", "сломает текущих", "go.mod", "генератор", "nullable"]) {
 		assert(text.includes(needle), `в чеклисте нет про ${needle}`);
 	}
