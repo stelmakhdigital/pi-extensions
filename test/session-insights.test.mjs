@@ -246,6 +246,25 @@ await check("insights: --cwd фильтрует, пустая выборка => 
 	assert(r.status === 1, `exit=${r.status}`);
 });
 
+// ── probe.py ──
+
+await check("probe: форма кандидата проигрывается по истории (bash и text)", () => {
+	const bash = JSON.parse(run("probe.py", ["--kind", "bash", "--pattern", "kubectl", "--json"]));
+	assert(bash.sessions === 12 && bash.hits === 4 && bash.sessions_with_hits === 4,
+		JSON.stringify(bash));
+	assert(bash.samples[0].value.includes("kubectl logs pod"), JSON.stringify(bash.samples));
+	const text = JSON.parse(run("probe.py", ["--kind", "text",
+		"--pattern", "Could not find edits", "--json"]));
+	assert(text.hits === 9, `hits=${text.hits}`);
+	assert(text.projected_per_30d > 0, "проекция на 30 дней не посчитана");
+	const zero = JSON.parse(run("probe.py", ["--kind", "bash",
+		"--pattern", "нет-такой-команды", "--json"]));
+	assert(zero.hits === 0 && zero.samples.length === 0, JSON.stringify(zero));
+	const bad = spawnSync("python3", [join(SCRIPTS, "probe.py"), "--pattern", "("],
+		{ encoding: "utf8", env });
+	assert(bad.status === 2 && bad.stderr.includes("regex"), bad.stderr);
+});
+
 // ── surface.py ──
 
 // Фикстура agent-директории: surface не должен зависеть от реально
