@@ -219,6 +219,7 @@ class SessionSummary:
     corrections: list = field(default_factory=list)      # строки-поправки пользователя
     implicit_corrections: list = field(default_factory=list)  # (kind, строка): repeat/echo/rework
     skill_loads: list = field(default_factory=list)       # имя скилла на каждый открытый SKILL.md
+    full_reads: list = field(default_factory=list)        # пути, прочитанные целиком (без offset)
     tool_call_total: int = 0
     ctx_turns: list = field(default_factory=list)   # размер контекста на каждом ходе модели
     last_turn_out: int = 0      # токены ответа последнего хода модели
@@ -353,6 +354,8 @@ def summarize_session(path: Path) -> Optional[SessionSummary]:
                             if sp.endswith("/SKILL.md") and "/" in sp:
                                 # авто-загрузка скилла моделью (не /скилл)
                                 s.skill_loads.append(sp.rsplit("/", 2)[-2])
+                            if sp and not (c.get("arguments") or {}).get("offset"):
+                                s.full_reads.append(sp)
                         if c.get("id"):
                             calls[c["id"]] = key
                         if key == s._failed_key:

@@ -359,6 +359,27 @@ def build_digest(summaries, args) -> dict:
                  "ходов: там правка (guard/скрипт) окупается дороже всего"),
     }
 
+    # Стоимость переоткрытия: файл, который в каждой сессии читают целиком, —
+    # это не «правило читай внимательнее», а не записанный факт: каждая сессия
+    # заново платит за discovery одного и того же. Кандидат в AGENTS.md проекта
+    # (сам факт, а не процедуру его поиска) или в скрипт.
+    home = str(Path.home())
+    reread_sessions: Counter = Counter()
+    reread_hits: Counter = Counter()
+    reread_projects: dict[str, set] = {}
+    for s in summaries:
+        project = (s.cwd or "?").rsplit("/", 1)[-1]
+        for path in set(s.full_reads):
+            if "/node_modules/" in path or "/.git/" in path or path.endswith("/SKILL.md"):
+                continue
+            shown = path.replace(home, "~", 1) if path.startswith(home) else path
+            reread_sessions[shown] += 1
+            reread_hits[shown] += s.full_reads.count(path)
+            reread_projects.setdefault(shown, set()).add(project)
+    reread = [{"path": p, "sessions": n, "reads": reread_hits[p],
+               "projects": sorted(reread_projects[p])[:3]}
+              for p, n in reread_sessions.most_common(20) if n >= args.min_reread]
+
     word_counter: Counter = Counter()
     for s in summaries:
         for line in prompt_lines(s):
@@ -385,6 +406,7 @@ def build_digest(summaries, args) -> dict:
             "representative": len(summaries) >= 10,
         },
         "sort": "cost" if sort_by_cost else "tokens",
+        "re_read": reread,
         "guard_vs_prose": guard_rule_cross(error_sig, summaries),
         "context_pressure": pressure,
         "first_divergence": divergence,
@@ -600,6 +622,18 @@ def render_markdown(d: dict) -> str:
         out.append("- Нет")
     out.append("")
 
+    out.append("## Переоткрытие (за что каждая сессия платит заново)")
+    if d["re_read"]:
+        for r in d["re_read"][:12]:
+            out.append(f"- {r['path']} — целиком в {r['sessions']} сессиях "
+                       f"({r['reads']} чтений, {', '.join(r['projects'])})")
+        out.append("- Кандидат не в «читай внимательнее», а в записанный факт проекта "
+                   "(или в скрипт, который отдаёт это за один вызов): файл, который "
+                   "каждая сессия перечитывает с нуля, уже оплачен много раз.")
+    else:
+        out.append("- нет файлов, перечитываемых целиком в нескольких сессиях")
+    out.append("")
+
     out.append("## Токены проекта (что именно стоит записать фактом)")
     if d["project_tokens"]:
         out.append(", ".join(f"`{r['token']}` ({r['count']})" for r in d["project_tokens"][:25]))
@@ -628,6 +662,8 @@ def main() -> int:
     p.add_argument("--all", action="store_true", dest="all",
                    help="Включать автоматические сессии (OM-извлечения и т.п.)")
     p.add_argument("--top", type=int, default=15, help="Сколько строк сессий в топ (default 15)")
+    p.add_argument("--min-reread", type=int, default=3, metavar="N",
+                   help="в раздел переоткрытия: файл прочитан целиком минимум в N сессиях")
     p.add_argument("--json", action="store_true", help="JSON вместо markdown")
     args = p.parse_args()
 

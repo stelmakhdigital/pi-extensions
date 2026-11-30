@@ -85,6 +85,10 @@ function sessionFile(name, opts = {}) {
 		seq++;
 		toolResult(9500, "bash", true, "Error: pod gitlab-runner-sima-01 not found (attempt 1)");
 	}
+	if (opts.readWhole) {
+		assistant(9300, { in: 100, out: 20, call: { name: "read", args: { path: opts.readWhole } } });
+		seq++;
+	}
 	if (opts.guardErrors) {
 		assistant(9700, { in: 100, out: 20, call: { name: "edit", args: { path: "/fixtures/proj/a/b/c.py" } } });
 		seq++;
@@ -123,6 +127,7 @@ for (let i = 0; i < 12; i++) {
 		corrections: i % 5 === 0,
 		skill: i % 6 === 0 ? "обязательные поля задачи: " + "x".repeat(300) : null,
 		skillRead: i === 0 ? "/x/wherever/demo-skill" : null,
+		readWhole: "/fixtures/proj/src/main.go",
 	});
 }
 
@@ -227,6 +232,18 @@ await check("insights: позиция первого расхождения и �
 	const md = run("insights.py", ["--since", "60d"]);
 	assert(md.includes("## Давление контекста"), "нет секции давления контекста");
 	assert(md.includes("## Первое расхождение"), "нет секции первого расхождения");
+});
+
+await check("insights: переоткрытие файла в нескольких сессиях поднят в re_read", () => {
+	const rr = digest.re_read;
+	const one = rr.find((r) => r.path === "/fixtures/proj/src/main.go");
+	assert(one && one.sessions === 12 && one.reads === 12, JSON.stringify(rr));
+	// SKILL.md в раздел не попадает (его учитывает surface)
+	assert(!rr.some((r) => r.path.endsWith("SKILL.md")), JSON.stringify(rr));
+	const thin = JSON.parse(run("insights.py", ["--since", "60d", "--min-reread", "13", "--json"]));
+	assert(thin.re_read.length === 0, JSON.stringify(thin.re_read));
+	const md = run("insights.py", ["--since", "60d"]);
+	assert(md.includes("## Переоткрытие"), "нет секции переоткрытия");
 });
 
 await check("insights: токен проекта поднят в project_tokens", () => {
