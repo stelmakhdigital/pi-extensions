@@ -94,6 +94,14 @@ TOKEN_RE = re.compile(
 )
 MIN_SIGNAL_CHARS = 20
 
+# Как читать имплицитные поправки из sessions.py.
+IMPLICIT_LABEL = {
+    "repeat": "повтор той же просьбы (агент не сделал)",
+    "echo": "пользователь цитирует фрагмент ответа",
+    "rework": "повторный вызов того же инструмента с теми же аргументами "
+              "после реплики пользователя",
+}
+
 
 def normalize_line(line: str) -> str:
     return re.sub(r"\s+", " ", line.strip()).lower()
@@ -154,6 +162,9 @@ def build_digest(summaries, args) -> dict:
     corrections_total = 0
     correction_lines: Counter = Counter()
     correction_projects: dict[str, set] = {}
+    implicit_total = 0
+    implicit_lines: dict[str, Counter] = {}
+    implicit_sessions: dict[str, set] = {}
     max_tool_output: dict[str, int] = {}
     compactions = 0
     models: set = set()
@@ -177,6 +188,11 @@ def build_digest(summaries, args) -> dict:
             k = normalize_line(line)
             correction_lines[k] += 1
             correction_projects.setdefault(k, set()).add((s.cwd or "?").rsplit("/", 1)[-1])
+        for kind, line in s.implicit_corrections:
+            implicit_total += 1
+            k = normalize_line(line)
+            implicit_lines.setdefault(kind, Counter())[k] += 1
+            implicit_sessions.setdefault(kind, set()).add(s.short_id)
         for t, ln in s.tool_output_max.items():
             max_tool_output[t] = max(max_tool_output.get(t, 0), ln)
 
@@ -259,6 +275,7 @@ def build_digest(summaries, args) -> dict:
             "compactions": compactions,
             "retries": retries_total,
             "corrections": corrections_total,
+            "corrections_implicit": implicit_total,
             "skill_injections": sum(inj_count.values()),
             "skill_injection_chars": sum(inj_chars.values()),
             "representative": len(summaries) >= 10,
@@ -279,6 +296,12 @@ def build_digest(summaries, args) -> dict:
         "corrections": [{"line": k, "count": n,
                          "projects": sorted(correction_projects.get(k, set()))[:5]}
                         for k, n in correction_lines.most_common(12)],
+        "implicit_corrections": {
+            kind: {"count": sum(cnt.values()), "sessions": len(implicit_sessions[kind]),
+                   "lines": [{"line": l, "count": n} for l, n in cnt.most_common(5)]}
+            for kind, cnt in sorted(implicit_lines.items(),
+                                    key=lambda kv: -sum(kv[1].values()))
+        },
         "skill_injections": [
             {"skill": n, "count": inj_count[n], "chars": inj_chars[n]}
             for n in sorted(inj_count, key=lambda k: -inj_chars[k])[:10]
@@ -311,7 +334,8 @@ def render_markdown(d: dict) -> str:
                  "стоимость: **$0.00** — провайдер не отдаёт цены, сортировка по токенам")
     out.append(f"- Сессий: **{t['sessions']}**, {cost_line}, "
                f"токенов: {t['tokens']:,}, медиана на сессию: {t['median_tokens_per_session']:,}")
-    out.append(f"- Ретраев: **{t['retries']}**, поправок пользователя: **{t['corrections']}**, "
+    out.append(f"- Ретраев: **{t['retries']}**, поправок пользователя: **{t['corrections']}**"
+               f" (явных) + **{t.get('corrections_implicit', 0)}** имплицитных, "
                f"компактаций: {t['compactions']}, инжектов тел скиллов: {t['skill_injections']} "
                f"({t['skill_injection_chars']:,} символов)")
     out.append(f"- Модели: {', '.join(t['models']) or '?'}")
@@ -354,12 +378,25 @@ def render_markdown(d: dict) -> str:
     out.append("")
 
     cr = d["corrections"]
+    imp = d.get("implicit_corrections") or {}
     out.append("## Поправки пользователя (ближайшее к «поведение разошлось»)")
     if cr:
         for row in cr:
             out.append(f"- {row['count']}x: {row['line']} ({', '.join(row['projects'])})")
     else:
         out.append("- Не найдено (маркеры: «нет,», «не надо», «я же просил», don't, stop, again)")
+    if imp:
+        out.append("")
+        out.append("Имплицитные — человек не сказал «нет», но поведение не то "
+                   "(люди так молчат чаще, чем пишут «нет»):")
+        for kind, block in imp.items():
+            out.append(f"- {IMPLICIT_LABEL.get(kind, kind)}: **{block['count']}** "
+                       f"в {block['sessions']} сессиях")
+            for row in block["lines"][:3]:
+                out.append(f"    - {row['count']}x: {row['line'][:150]}")
+    elif cr:
+        out.append("- Имплицитных (повтор просьбы / цитата ответа / повторный вызов того же "
+                   "инструмента после реплики) — 0")
     out.append("")
 
     out.append("## Максимальный размер tool output (символы)")

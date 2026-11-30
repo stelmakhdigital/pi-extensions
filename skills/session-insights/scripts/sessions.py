@@ -63,6 +63,43 @@ def redact(text: str, limit: int = 120) -> str:
     return t[:limit]
 
 
+# «продолжай», «что дальше?», «готово» — подталкивание, а не правка. Без этого
+# барьера rework набивается ими (на живой выборке было 275 срабатываний, и
+# треть верхних строк — именно эти реплики).
+NUDGE_RE = re.compile(
+    r"^(продолжай|продолжи|далше|что дальше\??|готово|ок(?:ей)?|да|ну|го"
+    r"|спасибо|ясно|понятно|хорошо|continue|keep going|go on|yes|no|ok)\W*$",
+    re.IGNORECASE)
+
+
+def is_nudge(text: str) -> bool:
+    return len(text.strip()) < 24 and bool(NUDGE_RE.match(text.strip()))
+
+
+def _words(text: str) -> list[str]:
+    return re.findall(r"[\w_-]{3,}", (text or "").lower())
+
+
+def text_sim(a: str, b: str) -> float:
+    """Jaccard по словам: «повтор той же просьбы» без распознавания смысла."""
+    wa, wb = set(_words(a)), set(_words(b))
+    return len(wa & wb) / len(wa | wb) if wa and wb else 0.0
+
+
+def echo_fragment(prev: str, text: str, n: int = 6) -> str:
+    """Фрагмент предыдущего ответа ассистента, дословно повторённый пользователем
+    (>= n слов подряд): правка вида «вот это вот — не надо». Корпус prev режется,
+    иначе на длинных ответах проверка становится квадратичной.
+    """
+    pw = _words(prev[-4000:])
+    tw = " " + " ".join(_words(text)) + " "
+    for i in range(0, max(0, len(pw) - n + 1)):
+        frag = " ".join(pw[i:i + n])
+        if frag in tw:
+            return frag
+    return ""
+
+
 def error_signature(text: str) -> str:
     return redact(text, 120)
 
@@ -178,6 +215,7 @@ class SessionSummary:
     tool_output_total: int = 0
     correction_count: int = 0
     corrections: list = field(default_factory=list)      # строки-поправки пользователя
+    implicit_corrections: list = field(default_factory=list)  # (kind, строка): repeat/echo/rework
     skill_loads: list = field(default_factory=list)       # имя скилла на каждый открытый SKILL.md
     tool_call_total: int = 0
     retries: int = 0  # повтор вызова с теми же аргументами сразу после его ошибки
@@ -206,6 +244,14 @@ def summarize_session(path: Path) -> Optional[SessionSummary]:
     s = SessionSummary(path=path)
     s.is_subagent = is_subagent_path(path)
     calls: dict = {}  # toolCallId -> (name, args[:100])
+    # имплицитные поправки: человек редко пишет «нет, не так», чаще молча
+    # повторяет просьбу, цитирует неудачный фрагмент или видит повторный вызов
+    # того же инструмента с теми же аргументами. CORRECTION_RE ловит единицы
+    # фраз на сотню сессий, то есть Шаг 2 SKILL.md опирается на пустую выборку.
+    keys_seen: set = set()
+    pending_text = ""      # текст user-хода, после которого ждём повтора вызова
+    last_asst = ""         # последний текст ассистента — для цитат-правок
+    last_ts = None         # метка последней записи любого роли — для «перебивания»
     for rec in iter_records(path):
         t = rec.get("type")
         if t == "session":
@@ -225,8 +271,10 @@ def summarize_session(path: Path) -> Optional[SessionSummary]:
             m = rec.get("message") or {}
             role = m.get("role")
             mts = m.get("timestamp")
+            prev_ts = last_ts
             if isinstance(mts, (int, float)):
                 s.last_at = datetime.fromtimestamp(mts / 1000.0, tz=timezone.utc)
+                last_ts = mts
             if role == "user":
                 s.user_count += 1
                 text = _extract_text(m.get("content"))
@@ -237,6 +285,22 @@ def summarize_session(path: Path) -> Optional[SessionSummary]:
                         text = rest
                 if text:
                     s.user_texts.append(text)
+                    flat = re.sub(r"\s+", " ", text).strip()
+                    prev = s.user_texts[-2] if len(s.user_texts) > 1 else ""
+                    nudge = is_nudge(flat)
+                    if len(flat) > 12 and not nudge and prev \
+                            and text_sim(prev, text) >= 0.6:
+                        s.implicit_corrections.append(("repeat", flat[:160]))
+                    elif last_asst and not nudge and echo_fragment(last_asst, text):
+                        s.implicit_corrections.append(("echo", flat[:160]))
+                    pending_text = (flat[:160] if s.tool_call_count and not nudge
+                                    and len(flat) >= 24
+                                    # реплика вразрез (пока агент ещё работал), а не
+                                    # ответ на его вопрос: иначе rework набивается
+                                    # обычными «ну и дальше что там с этим файлом»
+                                    and prev_ts is not None
+                                    and isinstance(mts, (int, float))
+                                    and (mts - prev_ts) / 1000.0 <= 20 else "")
                     if len(s.user_texts) == 1 and AUTOMATION_RE.match(
                             re.sub(r"\s+", " ", s.user_texts[0].lower())):
                         s.is_automation = True
@@ -247,6 +311,7 @@ def summarize_session(path: Path) -> Optional[SessionSummary]:
                             s.corrections.append(re.sub(r"\s+", " ", cline)[:160])
             elif role == "assistant":
                 s.assistant_count += 1
+                last_asst = _extract_text(m.get("content")) or last_asst
                 if m.get("model"):
                     s.models.add(m["model"])
                 u = m.get("usage") or {}
@@ -263,6 +328,11 @@ def summarize_session(path: Path) -> Optional[SessionSummary]:
                         s.tool_call_count += 1
                         s.tool_call_total += 1
                         key = (c.get("name", "?"), str(c.get("arguments") or "")[:100])
+                        if pending_text and key in keys_seen:
+                            # агент зациклился на том же вызове после реплики человека
+                            s.implicit_corrections.append(("rework", pending_text))
+                            pending_text = ""
+                        keys_seen.add(key)
                         if c.get("name") == "read":
                             sp = str((c.get("arguments") or {}).get("path") or "")
                             if sp.endswith("/SKILL.md") and "/" in sp:

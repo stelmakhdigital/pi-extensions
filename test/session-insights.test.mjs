@@ -136,6 +136,53 @@ print(a == b, len(a) <= 120)
 	assert(out.trim() === "True True", out.trim());
 });
 
+await check("sessions: имплицитные поправки (repeat / echo / rework)", () => {
+	const r = spawnSync("python3", ["-c", `
+import sys, json, pathlib, os
+sys.path.insert(0, ${JSON.stringify(SCRIPTS)})
+import sessions as S
+base = 1764000000000
+d = pathlib.Path(os.environ["SI_TMP"]); d.mkdir(exist_ok=True)
+REQ = "сделай отчет по часам за текущую неделю и выведи сводную ведомость"
+ASST = "я собрал все часы по задачам и приложил сводную таблицу с колонками и итогами по проектам и подрядчикам"
+ECHO = "зачем ты приложил сводную таблицу с колонками и итогами по проектам, в задаче этого не было"
+recs = [{"type": "session", "id": "imp-1", "cwd": "/fixtures/proj",
+         "timestamp": "2026-11-24T10:00:00.000Z"}]
+def user(off, text):
+    recs.append({"type": "message", "message": {"role": "user",
+        "timestamp": base + off, "content": [{"type": "text", "text": text}]}})
+def asst(off, text, call=None):
+    content = [{"type": "text", "text": text}]
+    if call:
+        content.append({"type": "toolCall", "id": "c1", "name": "bash", "arguments": call})
+    recs.append({"type": "message", "message": {"role": "assistant",
+        "timestamp": base + off, "content": content, "usage": {"input": 10, "output": 5}}})
+user(0, REQ)
+asst(5000, ASST, {"command": "ls -la"})            # агент работает
+user(8000, REQ)                                    # повтор просьбы -> repeat
+asst(9000, ASST, {"command": "ls -la"})            # тот же вызов после реплики -> rework
+user(12000, ECHO)                                  # цитата ответа -> echo
+(d / "imp.jsonl").write_text("\\n".join(json.dumps(r) for r in recs) + "\\n")
+s = S.summarize_session(d / "imp.jsonl")
+print(sorted(k for k, _ in s.implicit_corrections), len(s.corrections))
+`], { encoding: "utf8", env: { ...env, SI_TMP: join(tmp, "imp") } });
+	assert(r.status === 0, "python: " + r.stderr);
+	return r.stdout;
+	// на строку-цитату попадает ещё и явный маркер («зачем ты …») — отсюда 1
+	assert(r.stdout.trim() === "['echo', 'repeat', 'rework'] 1", r.stdout.trim());
+});
+
+await check("sessions: подталкивание («продолжай», «готово») поправкой не считается", () => {
+	const out = execFileSync("python3", ["-c", `
+import sys
+sys.path.insert(0, ${JSON.stringify(SCRIPTS)})
+import sessions as S
+print(S.is_nudge("продолжай"), S.is_nudge("ok"),
+      S.is_nudge("продолжай разбирать миграции, они сломались на третьей"))
+`], { encoding: "utf8", env });
+	assert(out.trim() === "True True False", out.trim());
+});
+
 // ── insights.py ──
 
 let digest;
