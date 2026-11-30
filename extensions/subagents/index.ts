@@ -85,7 +85,15 @@ const PHASE_FALLBACK_PROMPTS: Record<"planner" | "worker" | "reviewer", string> 
 let latestCtx: ExtensionContext | undefined;
 let configRef: SubagentsConfig | undefined;
 let backend: MuxBackend | undefined;
-const running = new Map<string, RunningSubagent>();
+/**
+ * Работа субагентов должна переживать /reload (включили другое расширение,
+ * поправили этот же код): jiti вычисляет модуль заново, поэтому карта живёт на
+ * globalThis и новый экземпляр расширения продолжает опекать те же панели.
+ * Без этого reload ронял панели (см. closesSurfacesOnShutdown) и терял агентов.
+ */
+const RUNNING_KEY = Symbol.for("pi.subagents.running");
+const running: Map<string, RunningSubagent> =
+	((globalThis as unknown as Record<symbol, unknown>)[RUNNING_KEY] ??= new Map<string, RunningSubagent>());
 let watchTimer: NodeJS.Timeout | undefined;
 let tickCount = 0;
 let lastWidgetJson = "";
@@ -397,6 +405,15 @@ export function shouldCheckSentinel(
 ): boolean {
 	if (!r.lastSnapshot) return now - r.startTime > config.watchdog.snapshotStaleMs;
 	return now - r.lastSnapshot.ts > config.watchdog.snapshotStaleMs * 2;
+}
+
+/**
+ * Только выход из pi ("quit") имеет право закрыть панели субагентов. Reload и
+ * замена сессии (new/resume/fork) роняли работающие прогоны: включение другого
+ * расширения = /reload = убить все панели.
+ */
+export function closesSurfacesOnShutdown(reason: string | undefined): boolean {
+	return reason === "quit";
 }
 
 /**
@@ -943,18 +960,34 @@ export default function subagentsExtension(pi: ExtensionAPI): void {
 	pi.on("session_start", (_event, ctx) => {
 		latestCtx = ctx;
 		refreshConfig();
+		// Панели переживают reload (см. closesSurfacesOnShutdown), а running —
+		// reload модуля через globalThis-стейдж: возвращаем их под наблюдение.
+		if ([...running.values()].some((r) => !r.finished)) {
+			lastWidgetJson = ""; // виджет снесён разрывом сессии — перерисовать принудительно
+			startWatch();
+			updateWidget();
+		}
 		void maybeHandoff(ctx); // watch стартует при первом spawn (см. startWatch)
 	});
 
-	pi.on("session_shutdown", () => {
+	pi.on("session_shutdown", (event) => {
 		stopWatch();
-		for (const r of [...running.values()]) {
-			if (r.finished) continue;
-			try {
-				void ensureBackend().close(r.surface);
-			} catch {}
+		// Панели закрываем только при выходе из pi: /reload (включили другое
+		// расширение) ронял работающие прогоны, а работа субагента уже оплачена.
+		if (closesSurfacesOnShutdown(event.reason)) {
+			for (const r of [...running.values()]) {
+				if (r.finished) continue;
+				try {
+					void ensureBackend().close(r.surface);
+				} catch {}
+			}
+			running.clear();
+			return;
 		}
-		running.clear();
+		// reload и форк продолжают ту же беседу — агентов опекаем дальше (см.
+		// session_start). Новая/открытая сессия — другая беседа: панели не трогаем,
+		// но результат вернуть некуда, поэтому снимаем учёт.
+		if (event.reason === "new" || event.reason === "resume") running.clear();
 	});
 
 	pi.registerTool({

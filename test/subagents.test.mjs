@@ -15,7 +15,7 @@ const session = jiti("../extensions/subagents/session.ts");
 const { createTmuxBackend } = jiti("../extensions/subagents/tmux-backend.ts");
 const ext = jiti("../extensions/subagents/index.ts");
 const child = jiti("../extensions/subagents/child.ts");
-const { buildLaunchScript, classifyPhase, waitForShellReady, renderDoctorReport, resultText, nextStallAction } = ext;
+const { buildLaunchScript, classifyPhase, waitForShellReady, renderDoctorReport, resultText, nextStallAction, closesSurfacesOnShutdown } = ext;
 
 const results = [];
 async function check(name, fn) {
@@ -348,6 +348,13 @@ await check("tmux: batchStatus — один list-panes на всех", async () 
 	]);
 	assert(map.get("%42") === true && map.get("%99") === false, "map: " + [...map]);
 	assert(calls.length === 1 && calls[0][0] === "list-panes" && calls[0].includes("-s"), "один вызов list-panes -s");
+});
+
+await check("shutdown: панели закрываем только на quit (reload не убивает прогоны)", () => {
+	assert(closesSurfacesOnShutdown("quit") === true, "quit обязан закрывать панели");
+	for (const reason of ["reload", "new", "resume", "fork", undefined]) {
+		assert(closesSurfacesOnShutdown(reason) === false, `${reason} не должен закрывать панели`);
+	}
 });
 
 // ── launch script ──
