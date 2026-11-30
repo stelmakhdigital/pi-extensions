@@ -11,15 +11,16 @@
  *   node lint-ui.mjs [путь или url] [--json] [--strict] [--rule-allow id,id]
  *
  * Правила не абсолютны: у части есть честные причины (например transition: all
- * в демке). Строку можно отключить комментарием:
+ * в демке или физические отступы в проекте без RTL). Строку можно отключить комментарием:
  *   // ui-lint-disable no-100vw
  */
 import { lstatSync, readFileSync, readdirSync, existsSync } from "node:fs";
 import { join, extname, relative, resolve } from "node:path";
 
-const SOURCE_EXT = new Set([".html", ".htm", ".css", ".scss", ".sass", ".less", ".jsx", ".tsx", ".vue", ".svelte", ".astro"]);
+const SOURCE_EXT = new Set([".html", ".htm", ".css", ".scss", ".sass", ".less", ".jsx", ".tsx", ".js", ".ts", ".vue", ".svelte", ".astro"]);
 const STYLE_EXT = new Set([".css", ".scss", ".sass", ".less"]);
 const TEMPLATE_EXT = new Set([".html", ".htm", ".jsx", ".tsx", ".vue", ".svelte", ".astro"]);
+const CODE_EXT = new Set([".js", ".ts", ".jsx", ".tsx", ".vue", ".svelte", ".astro"]);
 const SKIP_DIRS = new Set(["node_modules", ".git", "dist", "build", "coverage", ".next", ".nuxt", "ui-review"]);
 const MAX_FILES = 3000;
 
@@ -45,6 +46,19 @@ const RULES = [
 	{ id: "no-hardcoded-blank", level: "warn", exts: SOURCE_EXT, re: /(?:color|background(?:-color)?)\s*:\s*#(?:fff|ffffff|000|000000)\b/, msg: "чистый белый/чёрный вместо токенов поверхности" },
 	{ id: "no-remote-assets", level: "warn", exts: SOURCE_EXT, re: /@import[^;\n]*url\(\s*['"]?https?:|url\(\s*['"]?https?:\/\/[^)]*\.(?:woff2?|ttf|otf|css)\b|fonts\.googleapis|fonts\.gstatic|use\.typekit|cdn\.jsdelivr|unpkg\.com|cdnjs\.cloudflare/i, msg: "шрифты/стили с чужого CDN: self-host — экран не собирается офлайн и зависит от чужого хоста" },
 	{ id: "no-js-xss", level: "fail", exts: SOURCE_EXT, re: /(?:\.innerHTML\s*=|dangerouslySetInnerHTML)/, msg: "вставка HTML строкой: экранируй или используй текстовые узлы" },
+	// ── движение ──
+	{ id: "no-ease-in", level: "fail", exts: STYLE_EXT, re: /(?:transition|animation)[^;\n]*\bease-in\b(?!-)/, msg: "ease-in медленный ровно в момент старта — на входе и выходе ease-out" },
+	{ id: "no-scale-zero", level: "warn", exts: SOURCE_EXT, re: /\bscale\(\s*0(?:\s*[,)]|\s+0\s*\))|\bscale3d\(\s*0\s*,\s*0/, msg: "scale(0): предмет не появляется из ничего, начинать с 0.9-0.97 + opacity: 0" },
+	{ id: "no-layout-prop-animation", level: "fail", exts: STYLE_EXT, re: /(?:transition|animation)(?:-property)?\s*:[^;\n]*(?:[\s,:])(?:width|height|padding|margin|top|left|right|bottom|inset)\b/, msg: "анимация layout-свойства — пересчёт макета каждый кадр; брать transform/opacity (height оставляем только в аккордеоне)" },
+	{ id: "slow-ui-motion", level: "warn", exts: STYLE_EXT, re: /(?:transition|animation)(?:-duration)?\s*:[^;\n]*(?:[4-9]\d{2,}ms|(?<![\d.])[1-9](?:\.\d+)?s\b|(?<![\d.])0?\.[4-9]\d*s\b)/, msg: "дольше 400 мс: UI-движение живёт до 300 мс, длиннее — только модалка, drawer, шит и тост" },
+	{ id: "no-will-change-all", level: "fail", exts: STYLE_EXT, re: /will-change\s*:\s*all\b|^\s*\*\s*\{[^}]*will-change/, msg: "will-change: all или на * — каждый поднятый слой стоит памяти GPU; подсказка нужна одному слою и снимается" },
+	// ── локализация и направление ──
+	{ id: "no-physical-props", level: "warn", exts: STYLE_EXT, re: /(?:margin|padding)-(?:left|right)\s*:|text-align\s*:\s*(?:left|right)\b|float\s*:\s*(?:left|right)\b/, msg: "физическое свойство вместо логического (inline-start/end): RTL и арабская раскладка разедутся; снимай --rule-allow, если RTL точно не планируется" },
+	{ id: "no-string-concat-copy", level: "warn", exts: CODE_EXT, re: /["'`][^"'`]*["'`]\s*\+\s*[A-Za-z_$][\w.[\]]*\s*\+\s*["'`]/, msg: "текст склеен конкатенацией: плюрализация и порядок слов ломаются на переводе — брать формат с параметрами" },
+	// ── признаки генерации ──
+	{ id: "no-hard-offset-shadow", level: "warn", exts: STYLE_EXT, re: /box-shadow\s*:[^;\n]*\b\d+px\s+\d+px\s+0(?:px)?\b/, msg: "offset-тень с нулевым размытием — костюм, а не система глубны; у тени должны быть смещение и мягкое размытие" },
+	{ id: "no-kicker-label", level: "warn", exts: TEMPLATE_EXT, re: /class(?:Name)?\s*=\s*["'`][^"'`]*\b(kicker|eyebrow|overline)\b/i, msg: "kicker/eyebrow над заголовком: заголовок весёт сам, лейбл сверху — признак генерации" },
+	{ id: "no-system-display-face", level: "warn", exts: STYLE_EXT, re: /font-family\s*:[^;\n]*\b(?:Impact|Haettenschweiler|Arial Black|Franklin Gothic Bold)\b/i, msg: "системный display-шрифт как голос заголовков: на странице со своим языком нужна своя гарнитура (self-host)" },
 ];
 
 function usage(msg) {
@@ -134,6 +148,11 @@ function lintFile(file) {
 	// @keyframes без prefers-reduced-motion считаем по файлу целиком
 	if (STYLE_EXT.has(ext) && /@keyframes/.test(text) && !/prefers-reduced-motion/.test(text)) {
 		found.push({ rule: "no-keyframes-without-reduced-motion", level: "fail", line: 1, text: "@keyframes", msg: "анимации есть, prefers-reduced-motion нет" });
+	}
+	// Тёмная тема есть, а color-scheme нет: нативные контролы и прокрутка останутся светлыми
+	if (STYLE_EXT.has(ext) && /(prefers-color-scheme|\[data-theme=["']?dark)/.test(text) && !/(?<!prefers-)color-scheme\s*:/.test(text)) {
+		const line = text.split(/\r?\n/).findIndex((l) => /prefers-color-scheme|\[data-theme=["']?dark/.test(l)) + 1;
+		found.push({ rule: "no-dark-theme-without-color-scheme", level: "warn", line, text: "тёмная тема", msg: "color-scheme не объявлен: нативные контролы, плейсхолдеры и скроллбары останутся светлой темы" });
 	}
 	return found;
 }

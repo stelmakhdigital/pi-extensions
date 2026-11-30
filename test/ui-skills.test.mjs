@@ -125,10 +125,55 @@ check("ui-design/движение: носитель по задаче, reduced-m
 		"View Transitions",
 		"IntersectionObserver",
 		"INP",
-		"scroll reveal",
+		"Scroll reveal",
 	]) {
 		assert(text.includes(needle), `в скилле нет про ${needle}`);
 	}
+});
+
+check("ui-design/движение: ворота по частоте, значения, прерываемость, хореография, жесты", () => {
+	const text = read("skills", "ui-design", "references", "motion.md");
+	for (const needle of [
+		"Десятки раз в день",
+		"ease-in",
+		"scale(0)",
+		"cubic-bezier(0.23, 1, 0.32, 1)",
+		"spring",
+		"@starting-style",
+		"popLayout",
+		"Один вход на контейнер",
+		"touch-action",
+		"pointercancel",
+		"16.7 мс",
+		"drop-shadow",
+		"hover: hover",
+	]) {
+		assert(text.includes(needle), `в движении нет про ${needle}`);
+	}
+});
+
+check("ui-design/починка экрана: триаж, типы дрейфа, приёмы, поверхности браузера", () => {
+	const path = join(repo, "skills", "ui-design", "references", "polish.md");
+	assert(existsSync(path), "нет references/polish.md");
+	const text = readFileSync(path, "utf8");
+	for (const needle of [
+		"триаж",
+		"Одноразовая реализация",
+		"концептуальное расхождение",
+		"Усилить",
+		"Успокоить",
+		"Упростить",
+		"Укрепить",
+		"30-100 %",
+		"::selection",
+		"tabular-nums",
+		"color-scheme",
+		"DESIGN.md",
+	]) {
+		assert(text.includes(needle), `в починке экрана нет про ${needle}`);
+	}
+	// ревью не правит — обязано быть, куда отдавать находки
+	assert(read("skills", "ui-review", "SKILL.md").includes("references/polish.md"), "ui-review не ссылается на polish.md");
 });
 
 check("ui-design/данные: формы, вырожденные данные, форматтеры, состояния", () => {
@@ -167,6 +212,28 @@ check("ui-review: поведение виджетов описано и не п�
 	const text = skillText("ui-review");
 	for (const needle of ["aria-patterns.md", "aria-activedescendant", "showModal", "aria-live", "aria-sort", "skip-link"]) {
 		assert(text.includes(needle), `в скилле нет про ${needle}`);
+	}
+});
+
+check("ui-review: локализация, поверхности браузера, темы и целостность реализации в чеклисте", () => {
+	const text = read("skills", "ui-review", "references", "checklist.md");
+	for (const needle of [
+		"Локализация и направление",
+		"Поверхности браузера",
+		"Темы и токены",
+		"Целостность реализации",
+		"inline-start",
+		"tabular-nums",
+		"::selection",
+		"color-scheme",
+		"accent-color",
+		"scaleX(-1)",
+	]) {
+		assert(text.includes(needle), `в чеклисте нет про ${needle}`);
+	}
+	const code = read("skills", "ui-review", "references", "code.md");
+	for (const needle of ["Гидрация", "matchMedia", "pointercancel", "Intl"]) {
+		assert(code.includes(needle), `в ревью кода нет про ${needle}`);
 	}
 });
 
@@ -514,6 +581,12 @@ check("lint-ui: находит заведомые поломки и слушае
 			"html { overflow-x: hidden; }",
 			".hero { transition: all .3s; width: 100vw !important; }",
 			".card { border-left: 4px solid #7c3aed; }",
+			".slow { transition: transform .6s ease-in; }",
+			".grow { transition: height 200ms ease-out; }",
+			".pop { transform: scale(0); }",
+			".layers * { will-change: all; }",
+			".pad { margin-left: 8px; }",
+			"@media (prefers-color-scheme: dark) { body { background: #111 } }",
 			"@keyframes fade { from { opacity: 0 } }",
 		].join("\n")
 	);
@@ -522,6 +595,7 @@ check("lint-ui: находит заведомые поломки и слушае
 		[
 			"<main>",
 			"<p>Learn more · Acme Corp · lorem ipsum</p>",
+			"<span class=\"eyebrow\">Платформа нового поколения</span>",
 			"<button>🚀 Запуск</button>",
 			"<link rel=stylesheet href=https://fonts.googleapis.com/css2?family=Inter>",
 			"@font-face{font-family:X;src:url(https://cdn.example.com/x.woff2)}",
@@ -543,6 +617,14 @@ check("lint-ui: находит заведомые поломки и слушае
 		"no-side-stripe",
 		"no-purple-gradient",
 		"no-remote-assets",
+		"no-ease-in",
+		"slow-ui-motion",
+		"no-layout-prop-animation",
+		"no-scale-zero",
+		"no-will-change-all",
+		"no-physical-props",
+		"no-dark-theme-without-color-scheme",
+		"no-kicker-label",
 	]) {
 		assert(r.stdout.includes(`[${id}]`), `нет правила ${id}`);
 	}

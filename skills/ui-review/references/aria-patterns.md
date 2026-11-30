@@ -4,8 +4,6 @@
 
 Порядок проверки: сначала атрибуты (это видно в разметке и частично в axe), затем клавиатура (только руками или прогоном с `--click` и клавишами), затем объявление скринридером (только скринридером).
 
-Конспект собран по WAI-ARIA Authoring Practices и по мотивам `accessibility/aria-patterns.md` из `plugin87/ux-ui-agent-skills` (MIT).
-
 ## Раскрывающийся блок (disclosure)
 
 - Кнопка с `aria-expanded="true|false"`; `aria-controls` на id панели, если панель не вложенная. Панель скрыта через `hidden`, а не `height: 0 + opacity`.
