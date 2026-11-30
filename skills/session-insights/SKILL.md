@@ -13,6 +13,21 @@ description: "Анализ pi-сессий (~/.pi/agent/sessions) для улу�
 | `surface.py` | вес always-on: сколько символов лежит в контексте каждый ход (AGENTS.md, name+description скиллов) |
 | `ledger.py` | журнал вмешательств: запись заводится ДО правки, verdict — после замера частоты до/после |
 
+## Шаг 0 — прочитать журнал вмешательств
+
+```bash
+python3 ledger.py recall --cwd "$PWD" --cue "<форма ситуации, которую наметил>"
+```
+
+Журнал (`~/.pi/agent/session-insights/ledger.md`) — память о прошлых попытках,
+и она полезна, только если прочитана ДО правки. Recall поднимает: записи этого
+проекта, записи с похожим cue и их вердикты. Правка с вердиктом `hurt` или
+`reverted` на ту же форму — аргумент против черновика, а не приглашение
+переформулировать. `add` на похожий cue пишет предупреждение в stderr.
+
+Раз в несколько прогонов журнал стоит почистить: `python3 ledger.py prune --dry-run`
+(уносит в архив закрытые `hurt`/`reverted` старше 90 дней; открытые не трогает).
+
 ## Шаг 1 — digest
 
 ```bash
@@ -115,7 +130,15 @@ python3 ledger.py adopt --id edit-fresh-guard     # когда внесено
 python3 ledger.py check --id edit-fresh-guard     # позже: частота до/после
 python3 ledger.py check --id edit-fresh-guard --window 60   # шире, если паттерн редкий
 python3 ledger.py check --apply                   # записать предложенный verdict
+python3 ledger.py recall --cwd "$PWD" --cue '...'# что журнал знает ДО новой правки
+python3 ledger.py prune --dry-run                 # что можно унести в архив
 ```
+
+`check` разносит попадания по ЗАПИСЯМ сессии, а не по файлам: долгая сессия,
+пережившая дату принятия, попадает на обе стороны по своим меткам времени. Сырые
+`before/after` печатаются всегда, но `--ignore-model-shift` нужен явно: смена
+модели в окне сравнения сама по себе меняет частоту ошибок, поэтому без него
+вердикт становится `confounded`.
 
 `evidence` обязателен и обязан содержать числа/id сессий — без него `add` отказывает.
 Verdict: `helped` / `hurt` / `no observed effect` / `confounded` (несколько правок

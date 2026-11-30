@@ -353,6 +353,42 @@ print(r["verdict_suggested"], "менялась модель" in r.get("why", ""
 	assert(out.trim() === "confounded True True", out.trim());
 });
 
+await check("ledger: recall подтягивает проект, дубли cue и уже провалившиеся правки", () => {
+	const led = join(tmp, "recall.md");
+	const e2 = { ...env, SESSION_INSIGHTS_LEDGER: led };
+	const py = (args) => execFileSync("python3", [join(SCRIPTS, "ledger.py"), ...args],
+		{ encoding: "utf8", env: e2 });
+	py(["add", "--id", "one", "--cue", "edit падает на несовпадении oldText",
+		"--component", "guard", "--lesson", "требовать read", "--evidence", "9 сессий — 27 ошибок",
+		"--check", "Could not find", "--scope", "fixtures"]);
+	const add2 = spawnSync("python3", [join(SCRIPTS, "ledger.py"), "add", "--id", "two",
+		"--cue", "edit падает на несовпадении oldText повторно", "--component", "snippet",
+		"--lesson", "другая форма", "--evidence", "4 сессии — 12 ошибок", "--check", "Could not find"],
+		{ encoding: "utf8", env: e2 });
+	assert(add2.status === 0 && add2.stderr.includes("похож на one"), add2.stderr);
+	py(["verdict", "--id", "two", "--verdict", "hurt"]);
+	const r = JSON.parse(py(["recall", "--cwd", "/fixtures/proj",
+		"--cue", "edit падает на несовпадении oldText", "--json"]));
+	assert(r.total === 2 && r.open === 1, JSON.stringify({ t: r.total, o: r.open }));
+	assert(r.entries[0].id === "one" && r.entries[0].project_match, JSON.stringify(r.entries));
+	assert(r.entries.some((e) => e.id === "two" && e.verdict === "hurt"), "провалившаяся правка не видна");
+	assert(r.duplicate_cues.length === 1, JSON.stringify(r.duplicate_cues));
+});
+
+await check("ledger: prune уносит только старые закрытые, ручной текст остаётся", () => {
+	const led = join(tmp, "recall.md");
+	const e2 = { ...env, SESSION_INSIGHTS_LEDGER: led };
+	const py = (args) => execFileSync("python3", [join(SCRIPTS, "ledger.py"), ...args],
+		{ encoding: "utf8", env: e2 });
+	writeFileSync(led, readFileSync(led, "utf8").replace("### one", "## Ручная заметка\nне удалять\n\n### one"));
+	assert(py(["prune", "--stale", "0", "--dry-run"]).includes("к уносу: two"), "dry-run не нашёл two");
+	assert(py(["prune", "--stale", "0"]).includes("унесено 1: two"), "prune не сработал");
+	const r = JSON.parse(py(["recall", "--json"]));
+	assert(r.total === 1 && r.entries[0].id === "one", JSON.stringify(r.entries));
+	assert(readFileSync(led, "utf8").includes("не удалять"), "ручной текст удалён prune");
+	assert(readFileSync(join(tmp, "recall-archive.md"), "utf8").includes("verdict: hurt"), "архив пуст");
+});
+
 await check("ledger: verdict сохраняет ручной текст и неизвестные поля", () => {
 	const text = readFileSync(ledgerPath, "utf8");
 	writeFileSync(ledgerPath, text.replace("### edit-fresh", "## Ручные заметки\nне удалять\n\n### edit-fresh") + "\n### extra\nid-extra\ncue: c\nstatus: draft\n");

@@ -34,11 +34,16 @@ SESSION_INSIGHTS_LEDGER). Запись заводится ДО правки, ver
 
 Команды:
   ledger.py list
+  ledger.py recall [--cwd <путь проекта>] [--cue "<форма ситуации>"]
+                # читать ДО анализа: что журнал уже знает про этот проект и
+                # эту форму; подсказывает дубли cue и уже провалившиеся правки
   ledger.py add --id ... --cue ... --component ... --lesson ... --evidence ... \
                 [--confidence ...] [--check ...] [--scope ...] [--window 14d]
   ledger.py adopt --id ...            # фиксирует дату принятия
   ledger.py verdict --id ... --verdict helped [--note ...]
   ledger.py check [--id ...] [--window 60] [--json]  # частота паттерна до/после принятия
+  ledger.py prune [--stale 90] [--verdicts hurt,reverted] [--dry-run]
+                # протухшие записи уносятся в <ledger>-archive.md, журнал не разрастается
 """
 
 from __future__ import annotations
@@ -113,7 +118,7 @@ def patch_fields(entry_id: str, fields: dict[str, str], path: Path = LEDGER) -> 
     if not path.is_file():
         return False
     text = path.read_text(encoding="utf-8", errors="replace")
-    parts = re.split(r"(?m)(^### )", text)  # [преамбула, '### ', тело, '### ', тело, ...]
+    parts = _split_blocks(text)
     changed = False
     for i in range(2, len(parts), 2):
         head, sep, rest = parts[i].partition("\n")
@@ -245,6 +250,75 @@ def model_confounder(summaries, day: datetime, span: timedelta) -> str:
     return ""
 
 
+def _split_blocks(text: str) -> list[str]:
+    """[преамбула, '### ', тело, '### ', тело, ...] — как журнал видит patch_fields."""
+    return re.split(r"(?m)(^### )", text)
+
+
+def _block_id(head: str) -> str:
+    m = re.match(r"^(\S+)", head.strip())
+    return m.group(1) if m else ""
+
+
+def remove_entries(ids: list[str], path: Path = LEDGER) -> list[str]:
+    """Вырезает записи из журнала, возвращает их исходный текст (для архива)."""
+    if not path.is_file():
+        return []
+    wanted = set(ids)
+    parts = _split_blocks(path.read_text(encoding="utf-8", errors="replace"))
+    kept, moved = [parts[0]], []
+    for i in range(1, len(parts), 2):
+        body = parts[i] + parts[i + 1] if i + 1 < len(parts) else parts[i]
+        if _block_id(body[3:].partition("\n")[0]) in wanted:
+            moved.append(body.rstrip("\n") + "\n")
+        else:
+            kept.append(body)
+    if moved:
+        path.write_text("".join(kept), encoding="utf-8")
+    return moved
+
+
+_WORDS_RE = re.compile(r"[a-zа-яё0-9]{4,}")
+
+
+def cue_sim(a: str, b: str) -> float:
+    """Jaccard по значимым словам cue: форма ситуации, а не совпадение подстроки."""
+    wa = set(_WORDS_RE.findall((a or "").lower()))
+    wb = set(_WORDS_RE.findall((b or "").lower()))
+    if not wa or not wb:
+        return 0.0
+    return len(wa & wb) / len(wa | wb)
+
+
+def _open(e: dict) -> bool:
+    v = (e.get("verdict") or "").lower()
+    return v.startswith("proposed") or v.startswith("adopted")
+
+
+def recall(cwd: str = "", cue: str = "", limit: int = 10) -> dict:
+    """Что журнал уже знает к этому прогону: записи проекта, похожие формы,
+    возможные дубли. Журнал раньше только писали — правка, уже получившая
+    `hurt`, могла заводиться заново в каждом новом проекте.
+    """
+    entries = load()
+    cwd_l = (cwd or "").lower()
+    for e in entries:
+        scope = (_pattern_of(e)[1] or "").lower()
+        text = " ".join(e.get(k) or "" for k in ("cue", "lesson", "evidence")).lower()
+        e["project_match"] = bool(scope and scope in cwd_l) or bool(
+            cwd_l and any(w in text for w in _WORDS_RE.findall(cwd_l)))
+        e["cue_sim"] = round(cue_sim(cue, e.get("cue", "")), 2) if cue else 0.0
+    entries.sort(key=lambda e: (not e["project_match"], -e["cue_sim"], not _open(e)))
+    # дубли интересны и когда одна из форм уже проверена: «ты предлагаешь то, что
+    # уже получило hurt» — ровно ради этого журнал и читают
+    dupes = [(a["id"], b["id"]) for i, a in enumerate(entries) for b in entries[i + 1:]
+             if (_open(a) or _open(b))
+             and cue_sim(a.get("cue", ""), b.get("cue", "")) >= 0.5]
+    return {"ledger": str(LEDGER), "entries": entries[:limit], "total": len(entries),
+            "open": sum(1 for e in entries if _open(e)),
+            "duplicate_cues": dupes}
+
+
 def measure_change(e: dict, summaries, window_override: int | None = None,
                    ignore_model_shift: bool = False) -> dict:
     """Частота паттерна в сессиях до и после даты принятия (грубый A/B)."""
@@ -339,6 +413,18 @@ def main() -> int:
     sp = sub.add_parser("list", help="показать записи")
     sp.add_argument("--json", action="store_true")
 
+    sp = sub.add_parser("recall", help="что журнал уже знает (читать до нового анализа)")
+    sp.add_argument("--cwd", default="", help="путь проекта: подтянет его scope и упоминания")
+    sp.add_argument("--cue", default="", help="форма ситуации черновика — поиск похожих cue")
+    sp.add_argument("--limit", type=int, default=10)
+    sp.add_argument("--json", action="store_true")
+
+    sp = sub.add_parser("prune", help="унести протухшие записи в архив")
+    sp.add_argument("--stale", type=int, default=90, help="дней с даты записи/вердикта")
+    sp.add_argument("--verdicts", default="hurt,reverted",
+                    help="verdict'ы через запятую (открытые записи не трогает)")
+    sp.add_argument("--dry-run", action="store_true")
+
     sp = sub.add_parser("add", help="завести запись (верификация обязательна)")
     for name in ("id", "cue", "component", "lesson", "evidence"):
         sp.add_argument(f"--{name.replace('-', '_')}", required=True)
@@ -380,6 +466,53 @@ def main() -> int:
                 print(render_entry(e))
         return 0
 
+    if args.cmd == "recall":
+        r = recall(args.cwd, args.cue, args.limit)
+        if args.json:
+            print(json.dumps(r, ensure_ascii=False, indent=1))
+        elif not r["entries"]:
+            print(f"Журнал пуст ({r['ledger']}) — ни одна правка ещё не проверялась.")
+        else:
+            print(f"Журнал: {r['ledger']} (записей {r['total']}, открытых {r['open']})")
+            for e in r["entries"]:
+                tags = (["проект"] if e["project_match"] else []) \
+                    + ([f"cue~{e['cue_sim']}"] if e["cue_sim"] else [])
+                print(f"- {e['id']} [{e.get('verdict', '?')}] {e.get('component', '')}"
+                      + (f" ({', '.join(tags)})" if tags else ""))
+                print(f"    cue: {(e.get('cue') or '')[:140]}")
+                if not _open(e):
+                    print(f"    урок: {(e.get('lesson') or '')[:140]}")
+            if r["duplicate_cues"]:
+                print("\nЗаписи с похожим cue — возможно, это одно правило в двух "
+                      "формулировках или уже проверенная форма:")
+                for a, b in r["duplicate_cues"]:
+                    print(f"    {a} ~ {b}")
+        return 0
+
+    if args.cmd == "prune":
+        verdicts = [v.strip().lower() for v in args.verdicts.split(",") if v.strip()]
+        cutoff = datetime.now(timezone.utc) - timedelta(days=args.stale)
+        ids = [e["id"] for e in entries
+               if e.get("id") and not _open(e)
+               and (e.get("verdict") or "").lower().split()[0] in verdicts
+               and _day(e) and _day(e) < cutoff]
+        if not ids:
+            print(f"Нечего уносить: verdicts {verdicts} старше {args.stale}д "
+                  f"(открытые записи prune не трогает).")
+            return 0
+        if args.dry_run:
+            print("к уносу: " + ", ".join(ids))
+            return 0
+        moved = remove_entries(ids)
+        arch = LEDGER.with_name(LEDGER.stem + "-archive.md")
+        if not arch.is_file():
+            arch.write_text("# Архив журнала вмешательств\n\n"
+                            "Унесено `ledger.py prune`. recall их не видит.\n", encoding="utf-8")
+        with arch.open("a", encoding="utf-8") as f:
+            f.write("\n" + "\n".join(moved))
+        print(f"унесено {len(ids)}: {', '.join(ids)} -> {arch}")
+        return 0
+
     if args.cmd == "add":
         if len(args.evidence.strip()) < 8 or not re.search(r"\d", args.evidence):
             print("evidence обязан ссылаться на числа/сессии из digest "
@@ -394,6 +527,14 @@ def main() -> int:
         if any(e["id"] == args.id for e in entries):
             print(f"id {args.id} уже есть в журнале.", file=sys.stderr)
             return 2
+        near = [(e["id"], cue_sim(args.cue, e.get("cue", "")))
+                for e in entries if _open(e) and e.get("id")]
+        near = [(i, s) for i, s in near if s >= 0.5]
+        if near:
+            print("Внимание: открытый cue похож на "
+                  + ", ".join(f"{i} ({round(s, 2)})" for i, s in near)
+                  + " — если это та же форма, допили существующую запись, "
+                    "а не заводи вторую. Запись заведена.", file=sys.stderr)
         append({
             "id": args.id,
             "date": datetime.now(timezone.utc).strftime("%Y-%m-%d"),
