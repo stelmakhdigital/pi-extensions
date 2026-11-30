@@ -256,6 +256,8 @@ check("backend-review: манифест, делегирование метода
 	const text = skillText("backend-review");
 	// метод, порядок важности и формат отчёта живут в ponytail-review — здесь только специфика домена
 	assert(text.includes("ponytail-review"), "нет ссылки на ponytail-review");
+	assert(text.includes("ponytail-audit"), "нет роутинга на ponytail-audit для ревью целиком");
+	assert(/Смена протокола не отменяет/.test(text), "не сказано, что чеклист применяется в обоих протоколах");
 	assert(/не менять|только отч\u00ebт/.test(text), "нет ограничения «без правок»");
 	for (const needle of ["миграц", "индекс", "идемпот", "таймзон", "стектрейс", "сломает текущих", "go.mod", "генератор", "nullable"]) {
 		assert(text.includes(needle), `в чеклисте нет про ${needle}`);
