@@ -86,6 +86,10 @@ function sessionFile(name, opts = {}) {
 		toolResult(9500, "bash", true, "Error: pod gitlab-runner-sima-01 not found (attempt 1)");
 	}
 	if (opts.skill) user(`<skill name="demo" location="/s/SKILL.md">\n${opts.skill}\n</skill>\n\nсделай отчет по часам`, 600);
+	if (opts.skillRead) {
+		assistant(9100, { in: 50, out: 5, call: { name: "read", args: { path: `${opts.skillRead}/SKILL.md` } } });
+		seq++;
+	}
 	if (opts.rule) for (let i = 0; i < opts.rule; i++) user(RULE_LINE + (i ? "" : ""), 100 + i * 10000);
 	if (opts.fact) user(FACT_LINE, 200);
 	if (opts.log) user(`вывод из пода:\n${LOG_LINE}`, 300);
@@ -110,6 +114,7 @@ for (let i = 0; i < 12; i++) {
 		bashErrors: i % 3 === 0,
 		corrections: i % 5 === 0,
 		skill: i % 6 === 0 ? "обязательные поля задачи: " + "x".repeat(300) : null,
+		skillRead: i === 0 ? "/x/wherever/demo-skill" : null,
 	});
 }
 
@@ -230,6 +235,25 @@ await check("surface: правила загрузки скиллов pi (опи�
 	assert(s.totals.skills_always_on_chars >= 281 + one.always_on_chars, "шапка блока не учтена");
 	assert(one.body_chars < one.description_chars * 100, "тело не должно входить в always-on");
 	assert(s.agents_md.length === 1 && s.totals.agents_md_chars > 0, JSON.stringify(s.agents_md));
+});
+
+await check("surface: открытия скиллов за окно и кандидаты на вычёркивание", () => {
+	const envFix = { ...env, PI_CODING_AGENT_DIR: agentDir, SESSION_INSIGHTS_SKILL_ROOTS: "" };
+	const s = JSON.parse(execFileSync("python3", [join(SCRIPTS, "surface.py"), "--json"], { encoding: "utf8", env: envFix }));
+	const one = s.skills[0];
+	assert(one.loads === 1 && one.loads_auto === 1, JSON.stringify(one));
+	assert(one.chars_per_load === one.always_on_chars, `chars_per_load=${one.chars_per_load}`);
+	assert(s.usage.sessions_in_window === 12, JSON.stringify(s.usage));
+	assert(s.usage.never_loaded.length === 0, JSON.stringify(s.usage.never_loaded));
+	// второй скилл, который никто не открывал, должен попадать в never_loaded
+	mkdirSync(join(agentDir, "skills", "dead-skill"), { recursive: true });
+	writeFileSync(join(agentDir, "skills", "dead-skill", "SKILL.md"),
+		"---\nname: dead-skill\ndescription: никто его не звал\n---\n\nbody\n");
+	const s2 = JSON.parse(execFileSync("python3", [join(SCRIPTS, "surface.py"), "--json"], { encoding: "utf8", env: envFix }));
+	assert(s2.usage.never_loaded.join() === "dead-skill", JSON.stringify(s2.usage));
+	assert(s2.usage.never_loaded_chars > 0, "вес never-loaded не посчитан");
+	const md = execFileSync("python3", [join(SCRIPTS, "surface.py"), "--no-usage"], { encoding: "utf8", env: envFix });
+	assert(!md.includes("открыт за окно"), "--no-usage всё равно печатает колонку открытий");
 });
 
 await check("surface: пустой агент-каталог не роняет и даёт нули", () => {

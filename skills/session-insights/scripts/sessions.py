@@ -178,6 +178,7 @@ class SessionSummary:
     tool_output_total: int = 0
     correction_count: int = 0
     corrections: list = field(default_factory=list)      # строки-поправки пользователя
+    skill_loads: list = field(default_factory=list)       # имя скилла на каждый открытый SKILL.md
     tool_call_total: int = 0
     retries: int = 0  # повтор вызова с теми же аргументами сразу после его ошибки
     _failed_key: Optional[tuple] = None  # (name, args[:100]) упавшего вызова
@@ -262,6 +263,11 @@ def summarize_session(path: Path) -> Optional[SessionSummary]:
                         s.tool_call_count += 1
                         s.tool_call_total += 1
                         key = (c.get("name", "?"), str(c.get("arguments") or "")[:100])
+                        if c.get("name") == "read":
+                            sp = str((c.get("arguments") or {}).get("path") or "")
+                            if sp.endswith("/SKILL.md") and "/" in sp:
+                                # авто-загрузка скилла моделью (не /скилл)
+                                s.skill_loads.append(sp.rsplit("/", 2)[-2])
                         if c.get("id"):
                             calls[c["id"]] = key
                         if key == s._failed_key:

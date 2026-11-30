@@ -11,9 +11,13 @@
 конкурируют с бюджетом ответа модели. Любая рекомендация «добавь текст» должна
 называться в этих же единицах, а текст в обмен — вычтен.
 
+Заодно меряет, открывался ли скилл за окно вообще (`read` на SKILL.md или
+`/скилл`): вес без открытий — кандидат на удаление, а не на новое правило.
+
   python3 surface.py            # markdown
   python3 surface.py --json
   python3 surface.py --add 180  # что даст правило в 180 символов за 30 дней
+  python3 surface.py --no-usage # не ходить по сессиям (быстро, без колонки открытий)
 """
 
 from __future__ import annotations
@@ -133,15 +137,58 @@ def agents_md_files(project_cwds: list[str] | None = None) -> list[dict]:
     return sorted(out, key=lambda e: -e["chars"])
 
 
-def measure(project_cwds: list[str] | None = None) -> dict:
+def skill_usage(since: str) -> tuple[dict, list]:
+    """({имя: {auto, explicit, sessions}}, summaries). Сколько раз скилл реально
+    открывали: два способа загрузки — авто (read на SKILL.md) и явный `/скилл`
+    (инжект тела). Без этой колонки «что вычеркнуть» угадывается.
+    """
+    usage: dict[str, dict] = {}
+    try:
+        summaries = S.load_summaries(S.Filters(since=S.parse_when(since)))
+    except Exception:
+        return {}, []
+
+    def slot(key: str) -> dict:
+        return usage.setdefault(key, {"auto": 0, "explicit": 0, "sessions": 0})
+
+    for s in summaries:
+        keys = set(s.skill_loads) | {name for name, _ in s.skill_injections}
+        for name in s.skill_loads:
+            slot(name)["auto"] += 1
+        for name, _chars in s.skill_injections:
+            slot(name)["explicit"] += 1
+        for name in keys:
+            slot(name)["sessions"] += 1
+    return usage, summaries
+
+
+def measure(project_cwds: list[str] | None = None, usage: dict | None = None,
+            usage_sessions: int | None = None) -> dict:
     skills = skill_entries()
     amds = agents_md_files(project_cwds)
     skills_always = sum(s["always_on_chars"] for s in skills) + (SKILLS_HEADER if skills else 0)
     amds_chars = sum(a["chars"] for a in amds)
     total = skills_always + amds_chars
+    never = []
+    if usage is not None:
+        for sk in skills:
+            key = next((k for k in (sk["name"], Path(sk["path"]).parent.name)
+                        if isinstance(usage.get(k), dict)), None)
+            u = usage.get(key) or {}
+            sk["loads"] = u.get("auto", 0) + u.get("explicit", 0)
+            sk["loads_auto"] = u.get("auto", 0)
+            sk["loads_explicit"] = u.get("explicit", 0)
+            sk["sessions_with_load"] = u.get("sessions", 0)
+            sk["chars_per_load"] = (round(sk["always_on_chars"] / sk["loads"], 1)
+                                    if sk["loads"] else None)
+        never = [sk for sk in skills if sk["loads"] == 0]
     return {
         "agents_md": amds,
         "skills": skills,
+        "usage": None if usage is None else {
+            "sessions_in_window": usage_sessions,
+            "never_loaded": [s["name"] for s in never],
+            "never_loaded_chars": sum(s["always_on_chars"] for s in never)},
         "totals": {
             "agents_md_chars": amds_chars,
             "skills_count": len(skills),
@@ -155,18 +202,39 @@ def measure(project_cwds: list[str] | None = None) -> dict:
 
 def render(m: dict, add_chars: int | None, window_sessions: int | None) -> str:
     t = m["totals"]
+    usage = m.get("usage")
     out = ["## Вес always-on", ""]
     out.append(f"- AGENTS.md: {t['agents_md_chars']:,} символов ({len(m['agents_md'])} файл(ов))")
     out.append(f"- скиллов: {t['skills_count']}, их name+description+xml-обёртка в контексте всегда: "
                f"{t['skills_always_on_chars']:,} символов")
     out.append(f"- ИТОГО always-on по файлам на диске: ~{t['always_on_chars']:,} символов "
                f"(≈{t['always_on_tokens_est']:,} токенов на каждый ход; схемы тулз и системный промпт pi сюда не входят)")
+    if usage:
+        out.append(f"- открытий скиллов за окно ({usage['sessions_in_window']} сессий): "
+                   f"авто = read на SKILL.md, явно = /скилл")
     out.append("")
-    out.append("| скилл | description, символов | всегда в контексте (с разметкой) |")
-    out.append("|---|---|---|")
+    if usage:
+        out.append("| скилл | description, символов | всегда в контексте | открыт за окно | символов на открытие |")
+        out.append("|---|---|---|---|---|")
+    else:
+        out.append("| скилл | description, символов | всегда в контексте (с разметкой) |")
+        out.append("|---|---|---|")
     for s in m["skills"][:15]:
-        out.append(f"| {s['name']} | {s['description_chars']} | {s['always_on_chars']} |")
+        row = f"| {s['name']} | {s['description_chars']} | {s['always_on_chars']}"
+        if usage:
+            row += (f" | {s['loads']} (авто {s['loads_auto']}, явно {s['loads_explicit']})"
+                    f" | {s['chars_per_load'] if s['chars_per_load'] else '—'} |")
+        else:
+            row += " |"
+        out.append(row)
     out.append("")
+    if usage and usage["never_loaded"]:
+        out.append(f"- ни разу не открывались за окно: {', '.join(usage['never_loaded'])} "
+                   f"— это {usage['never_loaded_chars']:,} символов, платимых каждый ход за "
+                   f"то, что модель ни разу не открыла. Кандидаты на удаление/урезание "
+                   f"description, а не на новые правила.")
+    elif usage:
+        out.append("- за окно каждый скилл открывался хотя бы раз — вычёркивать нечего")
     for a in m["agents_md"][:5]:
         out.append(f"- `{a['path']}`: {a['chars']:,} символов, {a['lines']} строк")
     if add_chars:
@@ -188,21 +256,29 @@ def main() -> int:
     p.add_argument("--since", default="30d", help="окно для оценки частоты (default 30d)")
     p.add_argument("--projects", action="store_true",
                    help="добавить AGENTS.md проектов, встреченных в сессиях")
+    p.add_argument("--no-usage", action="store_true",
+                   help="не ходить по сессиям ради открытий скиллов (быстрый режим)")
     args = p.parse_args()
 
     cwds = None
     window_sessions = None
-    if args.projects or args.add:
+    usage = None
+    summaries = []
+    if not args.no_usage:
+        usage, summaries = skill_usage(args.since)
+        window_sessions = len(summaries)
+    if args.projects or (args.add and not summaries):
         try:
-            summaries = S.load_summaries(S.Filters.from_args(type("A", (), {
+            summaries = summaries or S.load_summaries(S.Filters.from_args(type("A", (), {
                 "since": args.since, "until": None, "cwd": [], "min_cost": None,
                 "errors_only": False, "all": False})()))
         except Exception:
             summaries = []
-        cwds = sorted({s.cwd for s in summaries if s.cwd})
         window_sessions = len(summaries)
+    if args.projects:
+        cwds = sorted({s.cwd for s in summaries if s.cwd})
 
-    m = measure(cwds)
+    m = measure(cwds, usage, len(summaries) if usage is not None else None)
     if args.json:
         m["add_estimate"] = (None if not args.add else {
             "chars": args.add,
