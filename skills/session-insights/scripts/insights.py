@@ -31,6 +31,7 @@ import re
 import statistics
 import sys
 from collections import Counter
+from pathlib import Path
 
 import sessions as S
 
@@ -101,6 +102,64 @@ IMPLICIT_LABEL = {
     "rework": "повторный вызов того же инструмента с теми же аргументами "
               "после реплики пользователя",
 }
+
+# Блокировки guard'ов и тексты правил, которые должны им соответствовать.
+# Guard'ы pi-расширений помечают блокировку своим id (`edit-fresh:`, `dir-guard:`),
+# слово guard в тексте не обязательно.
+GUARD_SIG_RE = re.compile(
+    r"заблокировано|blocked|\w+-guard\b|edit-fresh|injection-guard|text-guard",
+    re.IGNORECASE)
+# Служебные слова самих блокировок: они есть в каждой сигнатуре и ни о чём
+# не говорят про форму ситуации.
+GUARD_STOP = {"заблокировано", "blocked", "guard", "bash", "режим", "edit-fresh",
+              "автономного", "автономном", "песочница", "песочницы",
+              "интерактивно", "подтверди", "включи", "команда", "команду"}
+
+
+def _stems(text: str) -> set:
+    return {w for w in re.findall(r"[a-zа-я0-9_-]{5,}", (text or "").lower())
+            if w not in GUARD_STOP}
+
+
+def guard_rule_cross(error_sig: dict, summaries) -> list[dict]:
+    """Пересечение «guard блокирует» и «такое же правило написано в AGENTS.md».
+
+    Прозу модель может не дочитать, хук — нет. Если один и тот же запрет
+    встречается И как блокировка, И как правило в тексте, а блокировки продолжаются
+    — это не «надо ещё раз написать», а «текст не работает»: либо убрать его
+    (он ничего не даёт), либо переносить форму в guard/скрипт. Если правила в
+    тексте нет, а guard лупит — добавлять прозу бессмысленно, уже учит хук.
+    """
+    rules = []            # (путь, номер_строки, строка, стемы)
+    paths = {S.AGENT_DIR / "AGENTS.md", S.AGENT_DIR.parent / "AGENTS.md"}
+    paths |= {Path(cwd) / "AGENTS.md" for cwd in {s.cwd for s in summaries if s.cwd}}
+    for p in paths:
+        try:
+            text = p.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        for i, line in enumerate(text.splitlines(), 1):
+            if len(line.strip()) < 12:
+                continue
+            stems = _stems(line)
+            if stems:
+                rules.append((str(p), i, re.sub(r"\s+", " ", line.strip())[:160], stems))
+    rows = []
+    for tool, sigs in error_sig.items():
+        for sig, n in sigs.most_common(5):
+            if not GUARD_SIG_RE.search(sig):
+                continue
+            k = _stems(sig)
+            best = None
+            for path, ln, line, stems in rules:
+                shared = k & stems
+                if len(shared) >= 2 and (best is None or len(shared) > best["shared"]):
+                    best = {"path": path, "line": ln, "text": line, "shared": len(shared),
+                            "words": sorted(shared)[:6]}
+            rows.append({"tool": tool, "sig": sig[:120], "count": n,
+                         "rule": best})
+    return sorted(rows, key=lambda r: -r["count"])
+
 
 
 def normalize_line(line: str) -> str:
@@ -326,6 +385,7 @@ def build_digest(summaries, args) -> dict:
             "representative": len(summaries) >= 10,
         },
         "sort": "cost" if sort_by_cost else "tokens",
+        "guard_vs_prose": guard_rule_cross(error_sig, summaries),
         "context_pressure": pressure,
         "first_divergence": divergence,
         "sessions_top": sessions_rows[: args.top],
@@ -410,6 +470,24 @@ def render_markdown(d: dict) -> str:
     for p in d["by_project"]:
         out.append(f"| {p['project']} | {p['sessions']} | {p['tokens']:,} "
                    f"| {p['errors']} | {p['retries']} | {p['corrections']} |")
+    out.append("")
+
+    gv = d["guard_vs_prose"]
+    out.append("## Guard против текста (правил в AGENTS.md, а блокировки идут)")
+    if gv:
+        for r in gv:
+            if r["rule"]:
+                out.append(f"- {r['count']}x `{r['tool']}`: {r['sig'][:100]}")
+                out.append(f"    - правило УЖЕ написано: `{r['rule']['path']}:{r['rule']['line']}` — "
+                           f"«{r['rule']['text']}» (совпало слов: {r['rule']['shared']})")
+                out.append("    - значит проза не работает: её надо убирать (она ничего не даёт) "
+                           "или переносить форму в guard/скрипт, а не дописывать второй раз")
+            else:
+                out.append(f"- {r['count']}x `{r['tool']}`: {r['sig'][:100]}")
+                out.append("    - в AGENTS.md этого нет — и не надо: блокировку уже учит хук, "
+                           "правило в тексте только займёт место")
+    else:
+        out.append("- блокировок guard'ов за окно не было")
     out.append("")
 
     cp = d["context_pressure"]

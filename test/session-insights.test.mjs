@@ -85,6 +85,13 @@ function sessionFile(name, opts = {}) {
 		seq++;
 		toolResult(9500, "bash", true, "Error: pod gitlab-runner-sima-01 not found (attempt 1)");
 	}
+	if (opts.guardErrors) {
+		assistant(9700, { in: 100, out: 20, call: { name: "edit", args: { path: "/fixtures/proj/a/b/c.py" } } });
+		seq++;
+		// сигнатура guard'а: текст перекликается с правилом в фикстуре AGENTS.md
+		toolResult(9800, "edit", true,
+			`edit-fresh: /fixtures/proj/a/b/c.py изменился после read — перечитывай файл перед edit (occurrence ${opts.guardErrors})`);
+	}
 	if (opts.skill) user(`<skill name="demo" location="/s/SKILL.md">\n${opts.skill}\n</skill>\n\nсделай отчет по часам`, 600);
 	if (opts.skillRead) {
 		assistant(9100, { in: 50, out: 5, call: { name: "read", args: { path: `${opts.skillRead}/SKILL.md` } } });
@@ -112,6 +119,7 @@ for (let i = 0; i < 12; i++) {
 		fact: i % 4 === 0,
 		editErrors: i % 4 === 0 ? 3 : 0,
 		bashErrors: i % 3 === 0,
+		guardErrors: i % 6 === 0 ? i : 0,
 		corrections: i % 5 === 0,
 		skill: i % 6 === 0 ? "обязательные поля задачи: " + "x".repeat(300) : null,
 		skillRead: i === 0 ? "/x/wherever/demo-skill" : null,
@@ -228,8 +236,9 @@ await check("insights: токен проекта поднят в project_tokens"
 
 await check("insights: три ошибки edit свёрнуты в одну сигнатуру", () => {
 	const sigs = digest.tool_errors.signatures.edit ?? [];
-	assert(sigs.length === 1, `ожидал 1 сигнатуру edit, вижу ${sigs.length}: ${JSON.stringify(sigs)}`);
-	assert(sigs[0].count === 9, `count=${sigs[0].count}`);
+	const sig = sigs.find((r) => r.sig.includes("Could not find edits"));
+	assert(sig, `нет свёрнутой сигнатуры oldText: ${JSON.stringify(sigs)}`);
+	assert(sig.count === 9, `count=${sig.count}`);
 });
 
 await check("insights: поправки пользователя посчитаны", () => {
@@ -337,6 +346,23 @@ await check("surface: открытия скиллов за окно и канд�
 	assert(s2.usage.never_loaded_chars > 0, "вес never-loaded не посчитан");
 	const md = execFileSync("python3", [join(SCRIPTS, "surface.py"), "--no-usage"], { encoding: "utf8", env: envFix });
 	assert(!md.includes("открыт за окно"), "--no-usage всё равно печатает колонку открытий");
+});
+
+await check("insights: guard блокирует, а то же правило лежит в AGENTS.md", () => {
+	const envFix = { ...env, PI_CODING_AGENT_DIR: agentDir, SESSION_INSIGHTS_SKILL_ROOTS: "" };
+	const d = JSON.parse(execFileSync("python3", [join(SCRIPTS, "insights.py"),
+		"--since", "60d", "--json"], { encoding: "utf8", env: envFix }));
+	const rows = d.guard_vs_prose;
+	const hit = rows.find((r) => r.rule);
+	assert(hit, "не найдено пересечение: " + JSON.stringify(rows).slice(0, 400));
+	assert(hit.sig.includes("edit-fresh"), JSON.stringify(hit));
+	assert(hit.rule.path.endsWith(join(agentDir, "AGENTS.md")), JSON.stringify(hit.rule));
+	// не-guard ошибки в этот раздел попадать не должны
+	assert(rows.every((r) => /guard|edit-fresh|заблокировано|blocked/i.test(r.sig)),
+		JSON.stringify(rows.map((r) => r.sig)));
+	const md = execFileSync("python3", [join(SCRIPTS, "insights.py"), "--since", "60d"],
+		{ encoding: "utf8", env: envFix });
+	assert(md.includes("Guard против текста"), "нет секции guard vs prose");
 });
 
 await check("surface: пустой агент-каталог не роняет и даёт нули", () => {
