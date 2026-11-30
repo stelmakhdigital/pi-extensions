@@ -255,6 +255,51 @@ def build_digest(summaries, args) -> dict:
         if pr in by_project:
             by_project[pr]["corrections"] += s.correction_count
 
+    # Первое расхождение. Ошибка на 5-м ходу стоит дороже той же на 300-м: весь
+    # последующий контекст построен на ней, и её уже не «допроверить». Считаем
+    # позицию ошибки относительно длины сессии, а не только число ошибок.
+    diverge = []
+    early = 0
+    for s in summaries:
+        if s.first_error_turn and s.assistant_count:
+            pos = s.first_error_turn / s.assistant_count
+            diverge.append(pos)
+            if pos <= 0.2:
+                early += 1
+    # Давление контекста. Вес always-on сам по себе ничего не значит: 3k токенов
+    # — это трагедия в ходе с 20k контекста и шум в ходе со 180k. harness2
+    # считает самым дорогим провалом прогон, который reasoning'ом выбрал бюджет и
+    # ничего не выдал; у нас это последний ход с большим ответом и без tool call.
+    ctx_all = [n for s in summaries for n in s.ctx_turns if n]
+    pressure = {"turns": len(ctx_all)}
+    if ctx_all:
+        ctx_all.sort()
+        q = lambda f: ctx_all[min(len(ctx_all) - 1, int(len(ctx_all) * f))]
+        pressure["median_ctx"] = q(0.5)
+        pressure["p95_ctx"] = q(0.95)
+        pressure["max_ctx"] = ctx_all[-1]
+        pressure["turns_over_100k"] = sum(1 for n in ctx_all if n > 100_000)
+        pressure["turns_over_200k"] = sum(1 for n in ctx_all if n > 200_000)
+        try:
+            import surface as U
+            always_tokens = U.measure()["totals"]["always_on_chars"] / U.CHARS_PER_TOKEN
+            pressure["always_on_tokens"] = round(always_tokens)
+            pressure["always_on_share_of_median"] = round(always_tokens / max(1, q(0.5)), 4)
+        except Exception:
+            pass
+    burnt = [s for s in summaries
+             if s.last_turn_out >= 1500 and s.last_turn_calls == 0]
+    pressure["budget_burn_sessions"] = len(burnt)
+    pressure["budget_burn_ids"] = [s.short_id for s in burnt][:10]
+
+    divergence = {
+        "sessions_with_error": len(diverge),
+        "median_first_error_pos": (round(statistics.median(diverge), 2) if diverge else None),
+        "early": early,
+        "note": ("доля сессий, где первая ошибка инструмента случилась в первых 20% "
+                 "ходов: там правка (guard/скрипт) окупается дороже всего"),
+    }
+
     word_counter: Counter = Counter()
     for s in summaries:
         for line in prompt_lines(s):
@@ -281,6 +326,8 @@ def build_digest(summaries, args) -> dict:
             "representative": len(summaries) >= 10,
         },
         "sort": "cost" if sort_by_cost else "tokens",
+        "context_pressure": pressure,
+        "first_divergence": divergence,
         "sessions_top": sessions_rows[: args.top],
         "tool_errors": {
             "by_tool": dict(errors_by_tool.most_common(15)),
@@ -363,6 +410,38 @@ def render_markdown(d: dict) -> str:
     for p in d["by_project"]:
         out.append(f"| {p['project']} | {p['sessions']} | {p['tokens']:,} "
                    f"| {p['errors']} | {p['retries']} | {p['corrections']} |")
+    out.append("")
+
+    cp = d["context_pressure"]
+    out.append("## Давление контекста (против чего платится always-on)")
+    if cp.get("turns"):
+        share = cp.get("always_on_share_of_median")
+        out.append(f"- ходов модели: {cp['turns']:,}; размер контекста хода: медиана "
+                   f"{cp['median_ctx']:,}, p95 {cp['p95_ctx']:,}, макс {cp['max_ctx']:,} токенов"
+                   + (f" — всегда включённый текст (~{cp['always_on_tokens']:,} токенов) "
+                      f"съедает {share * 100:.1f}% медианного хода"
+                      if share else ""))
+        out.append(f"- ходов с контекстом >100k: {cp['turns_over_100k']:,}, "
+                   f">200k: {cp['turns_over_200k']:,} — чем больше ход, тем дешевле на нём "
+                   f"любое правило и тем дороже молчание guard'а")
+        out.append(f"- «съел бюджет» (последний ход: ответ >=1500 токенов без единого "
+                   f"tool call): {cp['budget_burn_sessions']} сессий "
+                   f"({', '.join(cp['budget_burn_ids']) or '—'}) — там текст в промпте "
+                   f"только отнимает место, правка нужна в другую сторону")
+    else:
+        out.append("- usage в сессиях не заполнен — мерить нечего")
+    out.append("")
+
+    fd = d["first_divergence"]
+    out.append("## Первое расхождение")
+    if fd["sessions_with_error"]:
+        out.append(f"- первая ошибка инструмента — в {fd['sessions_with_error']} сессиях окна, "
+                   f"медианная позиция: {int(fd['median_first_error_pos'] * 100)}% пути сессии")
+        out.append(f"- ранние аварии (в первых 20% ходов): **{fd['early']}** — "
+                   f"кандидаты в guard/скрипт в первую очередь: весь следующий "
+                   f"контекст построен на этой ошибке")
+    else:
+        out.append("- в окнах нет сессий с ошибкой инструмента")
     out.append("")
 
     te = d["tool_errors"]

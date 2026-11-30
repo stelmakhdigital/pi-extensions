@@ -204,6 +204,23 @@ await check("insights: императивная строка попадает в
 	assert(!noise.includes("git history"), "правило не должно попадать в noise");
 });
 
+await check("insights: позиция первого расхождения и давление контекста", () => {
+	const fd = digest.first_divergence;
+	// ошибки заложены в 6 сессиях из 12 (edit в трёх, bash в четырёх, одна совпадает);
+	// часть из них — в первых 20% хода, часть в середине
+	assert(fd.sessions_with_error === 6, JSON.stringify(fd));
+	assert(fd.early >= 1 && fd.median_first_error_pos > 0
+		&& fd.median_first_error_pos < 1, JSON.stringify(fd));
+	const cp = digest.context_pressure;
+	assert(cp.turns > 0 && cp.median_ctx > 0 && cp.max_ctx >= cp.median_ctx, JSON.stringify(cp));
+	// «съел бюджет» — последний ход с длинным ответом и без tool call; в фикстурах
+	// финальный ход короткий (500 токенов), поэтому ноль
+	assert(cp.budget_burn_sessions === 0, JSON.stringify(cp));
+	const md = run("insights.py", ["--since", "60d"]);
+	assert(md.includes("## Давление контекста"), "нет секции давления контекста");
+	assert(md.includes("## Первое расхождение"), "нет секции первого расхождения");
+});
+
 await check("insights: токен проекта поднят в project_tokens", () => {
 	const toks = digest.project_tokens.map((r) => r.token);
 	assert(toks.includes("whcups_openapi_owner"), `project_tokens: ${toks.join(",")}`);

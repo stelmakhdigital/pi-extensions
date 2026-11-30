@@ -214,10 +214,15 @@ class SessionSummary:
     tool_output_max: dict = field(default_factory=dict)  # tool -> max len(content)
     tool_output_total: int = 0
     correction_count: int = 0
+    first_error_turn: int = 0        # номер хода модели при первой ошибке инструмента (0 = не было)
+    first_correction_turn: int = 0   # то же для первой правки пользователя
     corrections: list = field(default_factory=list)      # строки-поправки пользователя
     implicit_corrections: list = field(default_factory=list)  # (kind, строка): repeat/echo/rework
     skill_loads: list = field(default_factory=list)       # имя скилла на каждый открытый SKILL.md
     tool_call_total: int = 0
+    ctx_turns: list = field(default_factory=list)   # размер контекста на каждом ходе модели
+    last_turn_out: int = 0      # токены ответа последнего хода модели
+    last_turn_calls: int = 0    # сколько тулзов было в том же ходе
     retries: int = 0  # повтор вызова с теми же аргументами сразу после его ошибки
     _failed_key: Optional[tuple] = None  # (name, args[:100]) упавшего вызова
 
@@ -309,6 +314,8 @@ def summarize_session(path: Path) -> Optional[SessionSummary]:
                         if cline and CORRECTION_RE.match(cline):
                             s.correction_count += 1
                             s.corrections.append(re.sub(r"\s+", " ", cline)[:160])
+                            if not s.first_correction_turn:
+                                s.first_correction_turn = s.assistant_count
             elif role == "assistant":
                 s.assistant_count += 1
                 last_asst = _extract_text(m.get("content")) or last_asst
@@ -323,10 +330,18 @@ def summarize_session(path: Path) -> Optional[SessionSummary]:
                 s.tok_output += int(u.get("output") or 0)
                 s.tok_cache_read += int(u.get("cacheRead") or 0)
                 s.tok_cache_write += int(u.get("cacheWrite") or 0)
+                # размер контекста этого хода: сколько модель реально прочитала,
+                # чтобы попасть в него (вход + кэш). Именно с этим размером
+                # конкурирует любой always-on текст.
+                s.ctx_turns.append(int(u.get("input") or 0) + int(u.get("cacheRead") or 0)
+                                   + int(u.get("cacheWrite") or 0))
+                s.last_turn_out = int(u.get("output") or 0)
+                s.last_turn_calls = 0
                 for c in m.get("content") or []:
                     if isinstance(c, dict) and c.get("type") == "toolCall":
                         s.tool_call_count += 1
                         s.tool_call_total += 1
+                        s.last_turn_calls += 1
                         key = (c.get("name", "?"), str(c.get("arguments") or "")[:100])
                         if pending_text and key in keys_seen:
                             # агент зациклился на том же вызове после реплики человека
@@ -351,6 +366,8 @@ def summarize_session(path: Path) -> Optional[SessionSummary]:
                 s.tool_output_total += len(text)
                 if m.get("isError"):
                     s.error_count += 1
+                    if not s.first_error_turn:
+                        s.first_error_turn = s.assistant_count
                     s.errors_by_tool[tool] = s.errors_by_tool.get(tool, 0) + 1
                     sig = error_signature(text)
                     if sig:
