@@ -21,6 +21,11 @@ SESSION_INSIGHTS_LEDGER). Запись заводится ДО правки, ver
 - verdict `confounded` предпочитать, когда за то же окно принято несколько
   записей или наблюдений меньше 5 на сторону;
 - «нет записи» — легальный исход, выдуманная атрибуция отравляет журнал;
+- запись в «до»/«после» идёт по ЗАПИСЯМ сессии, а не по файлу целиком: долгая
+  сессия, пережившая дату принятия, попадает на обе стороны по своим меткам
+  времени (`split_hits`); файл без меток считается по дате начала сессии;
+- смена модели в окне сравнения — confounder по построению (`--ignore-model-shift`
+  выключает проверку, если хочется увидеть сырые числа);
 - check ищет pattern по всему jsonl сессии, включая текст, который обсуждает саму
   ошибку (мои же правки session-insights повышают частоту «oldText»). Берите
   pattern из буквального текста ошибки (`Could not find (the exact text|edit)`),
@@ -150,7 +155,98 @@ def _pattern_of(e: dict) -> tuple[str | None, str, int]:
             int(win.group(1)) if win else 14)
 
 
-def measure_change(e: dict, summaries, window_override: int | None = None) -> dict:
+def _rec_dt(rec: dict) -> datetime | None:
+    """Время записи: ISO у header `session`, epoch ms у сообщений."""
+    ts = rec.get("timestamp")
+    if isinstance(ts, str):
+        try:
+            return datetime.fromisoformat(ts.replace("Z", "+00:00")).astimezone(timezone.utc)
+        except ValueError:
+            return None
+    m = rec.get("message")
+    mts = m.get("timestamp") if isinstance(m, dict) else None
+    if isinstance(mts, (int, float)):
+        return datetime.fromtimestamp(mts / 1000.0, tz=timezone.utc)
+    return None
+
+
+def split_hits(path: Path, start: datetime, day: datetime, rx) -> dict:
+    """Совпадения и число записей по ЗАПИСЯМ, а не по файлу целиком.
+
+    Прежняя мерка брала файл целиком и клала сессию в «до» или «после» по дате её
+    начала: сессия, начатая за день до принятия и жившая неделю после, складывала
+    все свои послеправочные ошибки в «до» (у нас сессии живут днями и по
+    тысячам сообщений). Файл без разбора по jsonl (ручные заметки, текстовые
+    фикстуры) меток не даёт: labeled=False, вызывающий решает по started_at.
+    """
+    out = {"before_hits": 0, "after_hits": 0, "before_recs": 0, "after_recs": 0,
+           "labeled": False, "whole": 0}
+    try:
+        text = path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return out
+    for line in text.splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            rec = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        dt = _rec_dt(rec) if isinstance(rec, dict) else None
+        if dt is None:
+            continue
+        out["labeled"] = True
+        n = len(rx.findall(line))
+        if dt < start:
+            continue
+        if dt < day:
+            out["before_recs"] += 1
+            out["before_hits"] += n
+        else:
+            out["after_recs"] += 1
+            out["after_hits"] += n
+    if not out["labeled"]:
+        out["whole"] = len(rx.findall(text))
+    return out
+
+
+def _models_by_side(summaries, day: datetime, span: timedelta) -> tuple[dict, dict]:
+    """модель -> число сессий на стороне (по дате начала сессии)."""
+    b: dict[str, int] = {}
+    a: dict[str, int] = {}
+    for s in summaries:
+        if not s.started_at:
+            continue
+        side = b if day - span <= s.started_at < day else (a if s.started_at >= day else None)
+        if side is None:
+            continue
+        for m in (getattr(s, "models", None) or {""}):
+            side[m] = side.get(m, 0) + 1
+    return b, a
+
+
+def model_confounder(summaries, day: datetime, span: timedelta) -> str:
+    """Почему частота могла сдвинуться не из-за правки, а из-за смены модели."""
+    b, a = _models_by_side(summaries, day, span)
+    if not b or not a:
+        return ""
+    only_b = [m for m in b if m not in a and b[m] >= 2]
+    only_a = [m for m in a if m not in b and a[m] >= 2]
+    if only_b or only_a:
+        bits = [f"{m} только {'до' if m in only_b else 'после'} ({b.get(m) or a.get(m)} сессий)"
+                for m in only_b + only_a]
+        return "в окне менялась модель: " + "; ".join(bits)
+    top_b = max(b.items(), key=lambda kv: kv[1])
+    top_a = max(a.items(), key=lambda kv: kv[1])
+    if top_b[0] != top_a[0]:
+        return (f"основная модель разная: до {top_b[0]} ({top_b[1]}), "
+                f"после {top_a[0]} ({top_a[1]})")
+    return ""
+
+
+def measure_change(e: dict, summaries, window_override: int | None = None,
+                   ignore_model_shift: bool = False) -> dict:
     """Частота паттерна в сессиях до и после даты принятия (грубый A/B)."""
     pattern, scope, win_days = _pattern_of(e)
     if window_override:
@@ -169,30 +265,37 @@ def measure_change(e: dict, summaries, window_override: int | None = None) -> di
         out["why"] = f"битый regex в check: {exc}"
         return out
     span = timedelta(days=win_days)
-
-    def hits(path: Path) -> int:
-        try:
-            return len(rx.findall(path.read_text(encoding="utf-8", errors="replace")))
-        except OSError:
-            return 0
+    start = day - span
 
     before = after = 0
     before_hits = after_hits = 0
+    straddling = 0
     for s in summaries:
         cwd = (s.cwd or "").lower()
         if scope and scope.lower() not in cwd:
             continue
         if not s.started_at:
             continue
-        n = hits(s.path)
-        if day - span <= s.started_at < day:
+        h = split_hits(s.path, start, day, rx)
+        if not h["labeled"]:
+            if start <= s.started_at < day:
+                before += 1
+                before_hits += h["whole"]
+            elif s.started_at >= day:
+                after += 1
+                after_hits += h["whole"]
+            continue
+        if h["before_recs"]:
             before += 1
-            before_hits += n
-        elif s.started_at >= day:
+            before_hits += h["before_hits"]
+        if h["after_recs"]:
             after += 1
-            after_hits += n
+            after_hits += h["after_hits"]
+        if h["before_recs"] and h["after_recs"]:
+            straddling += 1
     out.update({"before_sessions": before, "before_hits": before_hits,
-                "after_sessions": after, "after_hits": after_hits})
+                "after_sessions": after, "after_hits": after_hits,
+                "straddling_sessions": straddling})
     if before < 5 or after < 5:
         out["verdict_suggested"] = "confounded"
         out["why"] = f"на одной стороне {min(before, after)} сессий (<5) — сравнение незначимо"
@@ -220,6 +323,11 @@ def measure_change(e: dict, summaries, window_override: int | None = None) -> di
         out["verdict_suggested"] = "confounded"
         out["why"] = (f"за то же окно принято ещё: {', '.join(same_window)} — "
                       f"эффект не изолирован")
+    mc = "" if ignore_model_shift else model_confounder(summaries, day, span)
+    if mc:
+        out["model_confounder"] = mc
+        out["verdict_suggested"] = "confounded"
+        out["why"] = mc + " — разница частот может быть эффектом модели"
     return out
 
 
@@ -253,6 +361,8 @@ def main() -> int:
     sp.add_argument("--since", default="120d", help="окно сессий для сравнения (default 120d)")
     sp.add_argument("--window", type=int,
                     help="перекрыть окно записи (когда паттерн реже, чем окно)")
+    sp.add_argument("--ignore-model-shift", action="store_true",
+                    help="не считать смену модели confounder'ом (числа всё равно смотреть руками)")
     sp.add_argument("--apply", action="store_true",
                     help="записать suggested verdict в журнал")
     sp.add_argument("--json", action="store_true")
@@ -340,7 +450,8 @@ def main() -> int:
     filters = S.Filters()
     filters.since = S.parse_when(args.since)
     summaries = S.load_summaries(filters)
-    results = [measure_change(e, summaries, args.window) for e in wanted]
+    results = [measure_change(e, summaries, args.window, args.ignore_model_shift)
+               for e in wanted]
 
     if args.apply:
         for e, r in zip(wanted, results):
@@ -365,6 +476,9 @@ def main() -> int:
                       f"({bps}/сессию), "
                       f"после: {r['after_hits']} в {r['after_sessions']} "
                       f"({aps}/сессию)")
+                if r.get("straddling_sessions"):
+                    print(f"    {r['straddling_sessions']} сессий пересекли дату принятия — "
+                          f"их записи разнесены по сторонам по времени")
     return 0
 
 

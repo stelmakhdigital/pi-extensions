@@ -295,6 +295,64 @@ print(r["verdict_suggested"], r["before_sessions"], r["after_sessions"], "ни �
 	assert(out.trim() === "confounded 6 6 True", out.trim());
 });
 
+await check("ledger: сессия через дату принятия разносится по записям, а не целиком в «до»", () => {
+	const out = execFileSync("python3", ["-c", `
+import sys, json, pathlib, os
+from types import SimpleNamespace
+from datetime import datetime, timedelta, timezone
+sys.path.insert(0, ${JSON.stringify(SCRIPTS)})
+import ledger as L
+day = datetime.now(timezone.utc)
+d = pathlib.Path(os.environ["SI_TMP"]); d.mkdir(exist_ok=True)
+start = day - timedelta(days=30)
+p = d / "straddle.jsonl"
+lines = []
+for off, n in ((-20, 2), (5, 3)):        # 2 записи до принятия, 3 после
+    ts = int((day + timedelta(days=off)).timestamp() * 1000)
+    for i in range(n):
+        lines.append(json.dumps({"type": "message",
+            "message": {"timestamp": ts + i, "role": "user", "content": [{"type": "text", "text": "boom"}]}}))
+p.write_text("\\n".join(lines) + "\\n")
+ss = [SimpleNamespace(path=p, cwd="/proj/x", started_at=start,
+                      last_at=day + timedelta(days=5), models={"m1"})]
+e = {"id": "straddle", "check": 'pattern="boom" window=60d',
+     "verdict": "adopted " + day.strftime("%Y-%m-%d")}
+r = L.measure_change(e, ss)
+print(r["before_hits"], r["after_hits"], r["before_sessions"], r["after_sessions"],
+      r["straddling_sessions"])
+`], { encoding: "utf8", env: { ...env, SI_TMP: join(tmp, "straddle") } });
+	assert(out.trim() === "2 3 1 1 1", out.trim());
+});
+
+await check("ledger: в окне менялась модель => confounded, а не helped", () => {
+	const out = execFileSync("python3", ["-c", `
+import sys, pathlib, os
+from types import SimpleNamespace
+from datetime import datetime, timedelta, timezone
+sys.path.insert(0, ${JSON.stringify(SCRIPTS)})
+import ledger as L
+day = datetime.now(timezone.utc)
+d = pathlib.Path(os.environ["SI_TMP"]); d.mkdir(exist_ok=True)
+ss = []
+for i, (off, model) in enumerate([(-20, "glm"), (-19, "glm"), (-18, "glm"), (-17, "glm"),
+                                  (-16, "glm"), (-15, "glm"), (1, "qwen"), (2, "qwen"),
+                                  (3, "qwen"), (4, "qwen"), (5, "qwen"), (6, "qwen")]):
+    st = day + timedelta(days=off)
+    p = d / f"m{i}.jsonl"
+    p.write_text("\\n".join('{"type":"message","message":{"timestamp":%d,"content":[]}}'
+                           % int(st.timestamp() * 1000) for _ in range(4)) + "\\n")
+    # до принятия паттерн частый, после нулевой: без учёта модели это выглядело бы helped
+    p.write_text(p.read_text() + ("boom\\n" * 4 if model == "glm" else ""), encoding="utf-8")
+    ss.append(SimpleNamespace(path=p, cwd="/proj/x", started_at=st, models={model}))
+e = {"id": "models", "check": 'pattern="boom" window=30d',
+     "verdict": "adopted " + day.strftime("%Y-%m-%d")}
+r = L.measure_change(e, ss)
+print(r["verdict_suggested"], "менялась модель" in r.get("why", ""),
+      r.get("model_confounder", "") != "")
+`], { encoding: "utf8", env: { ...env, SI_TMP: join(tmp, "models") } });
+	assert(out.trim() === "confounded True True", out.trim());
+});
+
 await check("ledger: verdict сохраняет ручной текст и неизвестные поля", () => {
 	const text = readFileSync(ledgerPath, "utf8");
 	writeFileSync(ledgerPath, text.replace("### edit-fresh", "## Ручные заметки\nне удалять\n\n### edit-fresh") + "\n### extra\nid-extra\ncue: c\nstatus: draft\n");
