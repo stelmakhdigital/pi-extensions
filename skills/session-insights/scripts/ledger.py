@@ -24,6 +24,9 @@ SESSION_INSIGHTS_LEDGER). Запись заводится ДО правки, ver
 - запись в «до»/«после» идёт по ЗАПИСЯМ сессии, а не по файлу целиком: долгая
   сессия, пережившая дату принятия, попадает на обе стороны по своим меткам
   времени (`split_hits`); файл без меток считается по дате начала сессии;
+- вердикт считается относительно control-группы (те же окна, сессии вне scope
+  правки): за окно меняется состав работы и модель, и фоновый сдвиг паттерна
+  в контроле объясняет разницу не хуже правки (`relative_change`);
 - смена модели в окне сравнения — confounder по построению (`--ignore-model-shift`
   выключает проверку, если хочется увидеть сырые числа);
 - check ищет pattern по всему jsonl сессии, включая текст, который обсуждает саму
@@ -175,6 +178,9 @@ def _rec_dt(rec: dict) -> datetime | None:
     return None
 
 
+_HITS_CACHE: dict = {}
+
+
 def split_hits(path: Path, start: datetime, day: datetime, rx) -> dict:
     """Совпадения и число записей по ЗАПИСЯМ, а не по файлу целиком.
 
@@ -183,7 +189,12 @@ def split_hits(path: Path, start: datetime, day: datetime, rx) -> dict:
     все свои послеправочные ошибки в «до» (у нас сессии живут днями и по
     тысячам сообщений). Файл без разбора по jsonl (ручные заметки, текстовые
     фикстуры) меток не даёт: labeled=False, вызывающий решает по started_at.
+
+    Кэш — потому что control-группа читает те же файлы по каждой записи журнала.
     """
+    key = (str(path), start, day, rx.pattern)
+    if key in _HITS_CACHE:
+        return _HITS_CACHE[key]
     out = {"before_hits": 0, "after_hits": 0, "before_recs": 0, "after_recs": 0,
            "labeled": False, "whole": 0}
     try:
@@ -213,6 +224,7 @@ def split_hits(path: Path, start: datetime, day: datetime, rx) -> dict:
             out["after_hits"] += n
     if not out["labeled"]:
         out["whole"] = len(rx.findall(text))
+    _HITS_CACHE[key] = out
     return out
 
 
@@ -343,30 +355,39 @@ def measure_change(e: dict, summaries, window_override: int | None = None,
 
     before = after = 0
     before_hits = after_hits = 0
+    ctrl_before = ctrl_after = 0
+    ctrl_before_hits = ctrl_after_hits = 0
     straddling = 0
     for s in summaries:
-        cwd = (s.cwd or "").lower()
-        if scope and scope.lower() not in cwd:
-            continue
         if not s.started_at:
             continue
+        cwd = (s.cwd or "").lower()
+        in_scope = not scope or scope.lower() in cwd
         h = split_hits(s.path, start, day, rx)
         if not h["labeled"]:
-            if start <= s.started_at < day:
+            side_b = start <= s.started_at < day
+            side_a = s.started_at >= day
+            b, a = (h["whole"], 0) if side_b else ((0, h["whole"]) if side_a else (0, 0))
+            rec_b, rec_a = side_b, side_a
+        else:
+            b, a = h["before_hits"], h["after_hits"]
+            rec_b, rec_a = h["before_recs"], h["after_recs"]
+        if in_scope:
+            if rec_b:
                 before += 1
-                before_hits += h["whole"]
-            elif s.started_at >= day:
+                before_hits += b
+            if rec_a:
                 after += 1
-                after_hits += h["whole"]
-            continue
-        if h["before_recs"]:
-            before += 1
-            before_hits += h["before_hits"]
-        if h["after_recs"]:
-            after += 1
-            after_hits += h["after_hits"]
-        if h["before_recs"] and h["after_recs"]:
-            straddling += 1
+                after_hits += a
+            if rec_b and rec_a:
+                straddling += 1
+        else:
+            if rec_b:
+                ctrl_before += 1
+                ctrl_before_hits += b
+            if rec_a:
+                ctrl_after += 1
+                ctrl_after_hits += a
     out.update({"before_sessions": before, "before_hits": before_hits,
                 "after_sessions": after, "after_hits": after_hits,
                 "straddling_sessions": straddling})
@@ -377,6 +398,27 @@ def measure_change(e: dict, summaries, window_override: int | None = None,
     rb = before_hits / before
     ra = after_hits / after
     out.update({"before_per_session": round(rb, 3), "after_per_session": round(ra, 3)})
+
+    # Control: те же календарные окна, но сессии вне scope правки. За 14 дней
+    # меняется не только правка — меняется состав работы, модель, проект; если
+    # фоновая частота паттерна сдвинулась и в контроле, списывать сдвиг на
+    # правку нельзя. Вердикт считается относительно контроля, а не от «до».
+    rel = (ra / rb) if rb else None
+    if not scope:
+        out["control_note"] = ("в записи нет scope=... — контрольной группы неоткуда "
+                               "взять, вердикт по сырым частотам")
+    elif ctrl_before >= 5 and ctrl_after >= 5:
+        cb = ctrl_before_hits / ctrl_before
+        ca = ctrl_after_hits / ctrl_after
+        out["control_sessions"] = [ctrl_before, ctrl_after]
+        out["control_per_session"] = [round(cb, 3), round(ca, 3)]
+        if cb > 0:
+            ratio = ca / cb
+            out["control_ratio"] = round(ratio, 2)
+            if rb > 0:
+                rel = (ra / rb) / ratio
+                out["relative_change"] = round(rel, 2)
+
     if rb == 0 and ra == 0:
         out["verdict_suggested"] = "confounded"
         out["why"] = (f"паттерн не встречался ни до ни после в окне {win_days}д — "
@@ -384,9 +426,9 @@ def measure_change(e: dict, summaries, window_override: int | None = None,
     elif rb == 0:
         out["verdict_suggested"] = "hurt"
         out["why"] = "до принятия паттерн не встречался, после появился"
-    elif ra <= rb * 0.7:
+    elif rel is not None and rel <= 0.7:
         out["verdict_suggested"] = "helped"
-    elif ra >= rb * 1.3:
+    elif rel is not None and rel >= 1.3:
         out["verdict_suggested"] = "hurt"
     else:
         out["verdict_suggested"] = "no observed effect"
@@ -620,6 +662,16 @@ def main() -> int:
                 if r.get("straddling_sessions"):
                     print(f"    {r['straddling_sessions']} сессий пересекли дату принятия — "
                           f"их записи разнесены по сторонам по времени")
+                if r.get("control_per_session") and r.get("control_ratio") is not None:
+                    cb, ca = r["control_per_session"]
+                    print(f"    контроль (вне scope, те же окна): {cb}/сессию → {ca}/сессию, "
+                          f"сдвиг x{r['control_ratio']}; относительный эффект правки "
+                          f"x{r.get('relative_change', '?')}")
+                elif r.get("control_per_session"):
+                    print("    контроль: до правки паттерн в нём не встречался, "
+                          "фоновый сдвиг не измерить")
+                elif r.get("control_note"):
+                    print(f"    контроль: {r['control_note']}")
     return 0
 
 

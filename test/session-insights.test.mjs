@@ -479,6 +479,41 @@ await check("ledger: prune уносит только старые закрыты
 	assert(readFileSync(join(tmp, "recall-archive.md"), "utf8").includes("verdict: hurt"), "архив пуст");
 });
 
+await check("ledger: control-группа объясняет падение — не helped, а no observed effect", () => {
+	const out = execFileSync("python3", ["-c", `
+import sys, json, pathlib, os
+from types import SimpleNamespace
+from datetime import datetime, timedelta, timezone
+sys.path.insert(0, ${JSON.stringify(SCRIPTS)})
+import ledger as L
+day = datetime.now(timezone.utc)
+d = pathlib.Path(os.environ["SI_TMP"]); d.mkdir(exist_ok=True)
+
+def sess(i, off, cwd, booms):
+    st = day + timedelta(days=off)
+    p = d / f"s{i}.jsonl"
+    lines = [json.dumps({"type": "message", "message": {"timestamp": int(st.timestamp() * 1000),
+            "role": "user", "content": [{"type": "text", "text": "boom " * booms}]}})]
+    p.write_text("\\n".join(lines) + "\\n")
+    return SimpleNamespace(path=p, cwd=cwd, started_at=st, models={"m"})
+
+# группа правки (scope=proj-a): было 4 захода на сессию, стало 1 — выглядит как helped.
+# контроль (другие проекты) упал ровно так же: значит правка ни при чём.
+ss = ([sess(i, -20, "/x/proj-a", 4) for i in range(6)]
+      + [sess(10 + i, 2, "/x/proj-a", 1) for i in range(6)]
+      + [sess(20 + i, -20, "/x/proj-b", 4) for i in range(6)]
+      + [sess(30 + i, 2, "/x/proj-b", 1) for i in range(6)])
+e = {"id": "did", "check": 'pattern="boom" scope=proj-a window=30d',
+     "verdict": "adopted " + day.strftime("%Y-%m-%d")}
+r = L.measure_change(e, ss)
+print(r["verdict_suggested"], r.get("relative_change"), r.get("control_ratio"),
+      r["before_per_session"], r["after_per_session"])
+`], { encoding: "utf8", env: { ...env, SI_TMP: join(tmp, "did"),
+		SESSION_INSIGHTS_LEDGER: join(tmp, "did-empty.md") } });
+	// сырые частоты 4 -> 1 (ratio 0.25), контроль 4 -> 1 (0.25): относительный эффект 1.0
+	assert(out.trim() === "no observed effect 1.0 0.25 4.0 1.0", out.trim());
+});
+
 await check("ledger: verdict сохраняет ручной текст и неизвестные поля", () => {
 	const text = readFileSync(ledgerPath, "utf8");
 	writeFileSync(ledgerPath, text.replace("### edit-fresh", "## Ручные заметки\nне удалять\n\n### edit-fresh") + "\n### extra\nid-extra\ncue: c\nstatus: draft\n");
