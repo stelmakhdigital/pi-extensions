@@ -247,17 +247,19 @@ check("ui-review: ревью кода экранов плюс дев-серве�
 	}
 });
 
-check("review-backend: манифест, делегирование метода, чеклист бэкенда", () => {
+check("backend-review: манифест, делегирование метода, чеклист бэкенда", () => {
 	const skills = JSON.parse(read("package.json")).pi.skills;
-	assert(skills.includes("skills/review-backend"), "review-backend нет в pi.skills");
-	const meta = frontmatter(read("skills", "review-backend", "SKILL.md"));
-	assert(meta.name === "review-backend", `name=${meta.name}`);
+	assert(skills.includes("skills/backend-review"), "backend-review нет в pi.skills");
+	const meta = frontmatter(read("skills", "backend-review", "SKILL.md"));
+	assert(meta.name === "backend-review", `name=${meta.name}`);
 	assert((meta.description || "").length > 60, "description слишком короткий для роутинга");
-	const text = skillText("review-backend");
+	const text = skillText("backend-review");
 	// метод, порядок важности и формат отчёта живут в ponytail-review — здесь только специфика домена
 	assert(text.includes("ponytail-review"), "нет ссылки на ponytail-review");
 	assert(/не менять|только отч\u00ebт/.test(text), "нет ограничения «без правок»");
-	for (const needle of ["миграц", "индекс", "идемпот", "таймзон", "стектрейс", "сломает текущих"]) {
+	// протокол один: из awesome-coding берём знания, не формат
+	assert(/shared\/code-review\.md/.test(text), "нет запрета брать формат из awesome-coding");
+	for (const needle of ["миграц", "индекс", "идемпот", "таймзон", "стектрейс", "сломает текущих", "go.mod", "генератор", "nullable"]) {
 		assert(text.includes(needle), `в чеклисте нет про ${needle}`);
 	}
 });

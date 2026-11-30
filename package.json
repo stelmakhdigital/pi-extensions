@@ -46,7 +46,7 @@
       "extensions/edit-check/index.ts"
     ],
     "skills": [
-      "skills/review-backend",
+      "skills/backend-review",
       "skills/session-insights",
       "skills/ui-design",
       "skills/ui-review"
