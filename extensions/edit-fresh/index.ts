@@ -17,8 +17,12 @@ import { resolvePath } from "../paths.ts";
  * 2. Когда `edit` всё-таки упал на «не нашёл oldText» (файл был прочитан
  *    свежо, но модель потеряли табы/переносы), дописывает в тот же ответ
  *    ближайший реальный фрагмент файла или номера вхождений, если oldText не
- *    уникален. Без него модель идёт за текстом сама: 81 случай `sed -n`/
- *    `grep -n` следующим вызовом и 7 правил через `sed -i` в обход guard'ов.
+ *    уникален. Ищется oldText того `edits[N]`, который назван в ошибке: иначе
+ *    подсказка уходит не в ту правку (в чистом окне 27 сессий после 28.11 —
+ *    8 промахов из 16 называют edits[1..4]). Если совпавших окон нет вовсе —
+ *    так и пишет: без этого ответа модель идёт за текстом сама (в том же окне
+ *    6 промахов из 16 остались без подсказки, а следом за промахом 7 раз был
+ *    `sed -n`/`grep -n`).
  *
  * Механика:
  * - tool_result(read|write|edit) без ошибки → запоминаем mtime файла (Map в
@@ -63,13 +67,25 @@ const MAX_HINT_FILE = 2_000_000; // файлы больше — не наш сл
 
 const norm = (s: string) => s.replace(/\s+/g, " ").trim().toLowerCase();
 
-/** Стартовый oldText в вызове edit: список edits или одиночные поля. */
-function oldTextOf(input: Record<string, unknown>): string {
+/** Какой именно edits не сошёлся: pi пишет индекс в тексте ошибки. */
+const MISS_INDEX_RE = /Could not find edits\[(\d+)\]/;
+
+/**
+ * oldText упавшей правки: тот edits[N], который назван в ошибке, а не первый.
+ * С первым подсказка искала не ту правку: в чистом окне после 28.11 8 промахов
+ * из 16 называют edits[1..4]. Индекс может не совпасть со списком (правки
+ * нормализуются) — тогда берём любой непустой oldText, как раньше.
+ */
+function oldTextOf(input: Record<string, unknown>, errText: string): string {
 	const edits = input.edits;
 	if (Array.isArray(edits)) {
+		const m = MISS_INDEX_RE.exec(errText);
+		const named = m ? (edits[Number(m[1])] as { oldText?: unknown } | null) : null;
+		const t = named?.oldText;
+		if (typeof t === "string" && t) return t;
 		for (const e of edits) {
-			const t = (e as { oldText?: unknown } | null)?.oldText;
-			if (typeof t === "string" && t) return t;
+			const t2 = (e as { oldText?: unknown } | null)?.oldText;
+			if (typeof t2 === "string" && t2) return t2;
 		}
 	}
 	return typeof input.oldText === "string" ? input.oldText : "";
@@ -119,7 +135,7 @@ function hintOnMiss(event: ToolResultEvent, abs: string): ToolResultEventResult 
 		.map((c) => c.text)
 		.join("\n");
 	if (!MISS_RE.test(errText)) return;
-	const oldText = oldTextOf(event.input);
+	const oldText = oldTextOf(event.input, errText);
 	if (!oldText) return;
 	let text: string;
 	try {
@@ -145,8 +161,24 @@ function hintOnMiss(event: ToolResultEvent, abs: string): ToolResultEventResult 
 		};
 	}
 
-	const near = nearest(text.split("\n"), oldText);
-	if (!near) return;
+	const lines = text.split("\n");
+	const near = nearest(lines, oldText);
+	if (!near) {
+		// Окна не совпали ни в одном варианте — это тоже ответ. Молчание стоило
+		// модели похода за текстом: в окне после 28.11 6 промахов из 16 ушли без
+		// подсказки, следом за промахом 7 раз был `sed -n`/`grep -n`.
+		return {
+			content: [
+				...event.content,
+				{
+					type: "text" as const,
+					text:
+						`edit-hint: oldText не найден в ${path} (${lines.length} строк) ни в одном окне — ` +
+						"файл не тот, что в голове. Перечитай нужную область и копируй байты оттуда.",
+				},
+			],
+		};
+	}
 	return {
 		content: [
 			...event.content,

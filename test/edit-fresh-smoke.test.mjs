@@ -166,13 +166,34 @@ const touchExternal = () => utimesSync(file, new Date(), new Date(Date.now() + 5
 		if (!text.includes("Could not find the exact text")) throw new Error("пропал исходный текст ошибки");
 	});
 
-	await check("совпадений нет вовсе — подсказки нет", async () => {
+	await check("совпадений нет вовсе — подсказка честно об этом говорит", async () => {
 		const res = await editErr(
 			"zzz такой строки в файле нет",
 			"Could not find the exact text in hint.txt. The old text must match exactly including all whitespace and newlines.",
 			"h2",
 		);
-		if (res !== undefined) throw new Error("выдумана подсказка: " + JSON.stringify(res));
+		const text = joined(res);
+		if (!text.includes("oldText не найден в hint.txt")) throw new Error("нет честной подсказки: " + JSON.stringify(res));
+		if (!text.includes("ни в одном окне")) throw new Error("подсказка не говорит, что окон не нашлось: " + JSON.stringify(text));
+	});
+
+	await check("промах edits[1] — подсказка ищет oldText второго edits", async () => {
+		const res = await onResult({
+			type: "tool_result",
+			toolName: "edit",
+			toolCallId: "h2b",
+			input: {
+				path: "hint.txt",
+				edits: [
+					{ oldText: "package main", newText: "//go:build x" },
+					{ oldText: "if err != nil {\nreturn err\n}", newText: "x" },
+				],
+			},
+			content: [{ type: "text", text: "Could not find edits[1] in hint.txt. The oldText must match exactly including all whitespace and newlines." }],
+			isError: true,
+		}, ctx);
+		const text = joined(res);
+		if (!text.includes("\tif err != nil {")) throw new Error("не тот edits в подсказке: " + JSON.stringify(text));
 	});
 
 	await check("oldText не уникален — подсказка с номерами строк", async () => {
