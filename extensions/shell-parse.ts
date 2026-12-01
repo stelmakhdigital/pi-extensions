@@ -1,7 +1,7 @@
 /**
  * Разбор shell-команд на один лад. Общий для bash-guard (оценка риска),
- * dir-guard (какие пути трогает команда) и bash-exit-hint (какая утилита даёт
- * код выхода). До этого модуля каждый из трёх парсил по-своему: shell-quote,
+ * dir-guard (какие пути трогает команда) и injection-guard (какие команды
+ * исполняются). До этого модуля каждый из трёх парсил по-своему: shell-quote,
  * `split(/\s+/)` и `split(/&&|\|\||;/)` — расходились они на кавычках, и
  * `grep "a && b" f` для одного guard'а был одной командой, для другого двумя.
  *
@@ -97,42 +97,6 @@ export function headUtility(argv: string[]): string | null {
 		return tok.slice(tok.lastIndexOf("/") + 1);
 	}
 	return null;
-}
-
-/**
- * Головные утилиты, чей код выхода и есть код всей команды: для каждого
- * сегмента цепочки (`&&`, `||`, `;`, перевод строки) — первая утилита
- * последней стадии конвейера (у пайпа код берёт последняя команда).
- * null, если хотя бы один сегмент неразрешим (глоб, пустота): caller не должен
- * делать выводов о всей команде по разобранной её части.
- */
-export function chainHeads(command: string): string[] | null {
-	const heads: string[] = [];
-	for (const line of physicalLines(command)) {
-		const headsOfLine = lineHeads(line);
-		if (!headsOfLine) return null;
-		heads.push(...headsOfLine);
-	}
-	return heads.length ? heads : null;
-}
-
-function lineHeads(line: string): string[] | null {
-	let tokens: Token[];
-	try {
-		tokens = parseTokens(line, { keepVariables: true });
-	} catch {
-		return null;
-	}
-	const heads: string[] = [];
-	for (const segment of splitOnOps(tokens, CHAIN_OPS)) {
-		const stages = splitOnOps(segment, ["|"]);
-		const last = stages[stages.length - 1];
-		if (!last) return null;
-		const head = headUtility(tokensToStrings(last));
-		if (!head) return null;
-		heads.push(head);
-	}
-	return heads.length ? heads : null;
 }
 
 const SHELLS = new Set(["sh", "bash", "zsh", "dash", "fish", "ksh"]);

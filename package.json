@@ -36,15 +36,11 @@
       "extensions/bash-guard/index.ts",
       "extensions/injection-guard/index.ts",
       "extensions/edit-fresh/index.ts",
-      "extensions/bash-exit-hint/index.ts",
       "extensions/text-guard/index.ts",
       "extensions/ask-user-question/index.ts",
       "extensions/subagents/index.ts",
       "extensions/sandbox/index.ts",
-      "extensions/gen-speed/index.ts",
-      "extensions/todo/index.ts",
-      "extensions/todo-hygiene/index.ts",
-      "extensions/edit-check/index.ts"
+      "extensions/gen-speed/index.ts"
     ],
     "skills": [
       "skills/backend-review",

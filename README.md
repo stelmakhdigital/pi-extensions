@@ -16,15 +16,11 @@
 | [bash-guard](extensions/bash-guard/) | Запрос «Выполнить / Отменить» на рискованный bash + жёсткий «пол» для катастрофических | `/bash-guard`, `/bash-guard:rm`, `--bash-guard-disabled`, `--bash-guard-auto-allow`, `--bash-guard-git-strict` |
 | [injection-guard](extensions/injection-guard/) | Метки `UNTRUSTED` на внешних данных, блок «секрет + сеть», маскирование ключей, подтверждение опасных действий после внешнего контента | `/injection-guard` (off/label/strict), `/injection-guard:stats`, `--injection-guard-off`, `--injection-guard-strict` |
 | [edit-fresh](extensions/edit-fresh/) | Блок `edit`, если файл не читали или он изменился после read (правка «по памяти»); при промахе `oldText` дописывает в ответ ближайший реальный фрагмент файла или номера вхождений | всегда включено, `--edit-fresh-disabled` (команды нет) |
-| [bash-exit-hint](extensions/bash-exit-hint/) | Снимает флаг ошибки с `grep`/`rg`/`diff` с exit 1 (в том числе после `cd dir && …`) и дописывает пояснение, чтобы модель не ретраила штатный код | всегда включено (команд и флагов нет) |
 | [text-guard](extensions/text-guard/) | Контроль текста модели: без эмодзи, стрелок и слов-маркеров ИИ-стиля; автофикс | `/text-guard` (off/warn/strict, дефолт warn), `/text-guard:fix`, `/text-guard:stats`, `--text-guard-off`, `--text-guard-strict` |
 | [ask-user-question](extensions/ask-user-question/) | Инструмент `ask_user_question`: один вопрос с вариантами и ожидание ответа | всегда включено |
 | [subagents](extensions/subagents/) | Асинхронные подагенты в tmux со стиром результата, resume и interrupt | `/spawn`, `/subagents`, `/iterate`, `/plan`, `--subagents-disabled` (нужен tmux) |
 | [sandbox](extensions/sandbox/) | Пер-командная изоляция bash (bwrap / sandbox-exec), fail-closed | `/sandbox status\|on <dev\|untrusted\|vm\|off>\|test\|forget`, `--sandbox-level`, файл `.sandbox` в проекте |
 | [gen-speed](extensions/gen-speed/) | Бейдж скорости генерации и TTFT | всегда включено |
-| [todo](extensions/todo/) | Живой чек-лист сессии: инструмент `todo` (add с `beforeId`, toggle, move) + виджет над редактором; в оверлее правится без модели (`a` новая задача, `d` убрать, `c` очистить, `-`/`+` или `Shift+↑↓` двигать пункт); заброшенный план тускнеет и исчезает | `/todos`, `/todos clear` |
-| [todo-hygiene](extensions/todo-hygiene/) | Надзор над `todo`: блок точных дублей add, предупреждение «похоже на #N», блок `clear` при открытых пунктах (повтор = подтверждение), сводка «открыто N из M» и одно напоминание за сессию в конце хода | всегда включено (идёт в `pi.extensions` после `todo`; команды нет), выкл. фильтром `extensions/todo-hygiene/*` или `pi --no-extensions` |
-| [edit-check](extensions/edit-check/) | Проверка в конце прогона, ошибки — обратно модели. Команда: `.edit-check.json` → npm `typecheck`/… → `tsc --noEmit` → `go vet ./...` (по `go.mod`) → `ruff check .` (по `pyproject.toml`/`requirements.txt`); бинарь ищется в PATH, ничего не ставится | `/edit-check` (проверить сейчас), `/edit-check off`, `.edit-check.json` |
 
 Порядок строк — порядок загрузки, он значим (см. [Порядок загрузок](#порядок-загрузок)).
 Подробности — в README каждого расширения (ссылка в таблице) и в разделах ниже.
@@ -104,10 +100,6 @@ glob `*`; `redact` — `off`/`bash`/`all`; `redactAllow` — значения-ф
   команду, которая в итоге всё равно блокируется.
 - `sandbox` — последним из тех, кто меняет bash-команду: guard'ы обязаны
   разбирать сырую команду, а не обёртку `bwrap`/`sandbox-exec`.
-- `edit-check` последним — ему нужен чистый `tool_result`.
-- `todo-hygiene` сразу после `todo` — он висит над его `tool_call`/`tool_result`
-  и пересобирает список из его результатов; с остальными порядок не конфликтует,
-  рядом он держится, чтобы манифест читался по паре «инструмент — надзор».
 
 Следствия порядка закрыты явными мостами, а не угадыванием по тексту:
 
@@ -116,15 +108,10 @@ glob `*`; `redact` — `off`/`bash`/`all`; `redactAllow` — значения-ф
   спрашивает (изоляция уже ограничила хост), но «пол» жёсткого блока держит —
   рабочий каталог внутри песочницы доступен на запись. Нет sandbox'а или
   предикат бросил — guard спрашивает как обычно.
-- bash-exit-hint и injection-guard. injection-guard закрывает вывод в
-  `UNTRUSTED`-фрейс раньше, и строка `Command exited with code 1` перестаёт быть
-  последней — hint срезает хвост фрейса перед проверкой.
 - Субагенты. Состояние guard'ов из `guard-state.json` в ребёнке не читается:
   `dir-guard` всегда включён, `injection-guard`/`text-guard` в strict, у
   `bash-guard` остаётся «пол». `/dir-guard off` в родителе на детей не
   распространяется — это fail-safe, а не рассинхрон.
-- edit-check запускает проверку через `spawn`, мимо `sandbox` и `bash-guard`:
-  typecheck исполняется на хосте. Учитывайте это при `sandbox untrusted`.
 
 Фильтры в `settings.json` порядок манифеста сохраняют. Одно исключение:
 force-include вида `+extensions/...` дописывает файл в конец списка и порядок
@@ -194,16 +181,12 @@ pi update --extensions   # обновить пакеты (подтянет ак�
 | bash-guard | `extensions/bash-guard/*` |
 | dir-guard | `extensions/dir-guard/*` |
 | edit-fresh | `extensions/edit-fresh/*` |
-| bash-exit-hint | `extensions/bash-exit-hint/*` |
 | injection-guard | `extensions/injection-guard/*` |
 | text-guard | `extensions/text-guard/*` |
 | ask-user-question | `extensions/ask-user-question/*` |
 | sandbox | `extensions/sandbox/*` |
 | subagents | `extensions/subagents/*` |
 | gen-speed | `extensions/gen-speed/*` |
-| todo | `extensions/todo/*` |
-| todo-hygiene | `extensions/todo-hygiene/*` |
-| edit-check | `extensions/edit-check/*` |
 
 Далее — пример для каждого (глобальные настройки `~/.pi/agent/settings.json`).
 
@@ -563,8 +546,6 @@ extensions/
     index.ts                  # блок путей вне CWD и сверх allowlist'а секретов
   edit-fresh/
     index.ts                  # блок edit без свежего read
-  bash-exit-hint/
-    index.ts                  # штатный exit 1 у grep/diff — не ошибка
   text-guard/
     index.ts                  # стиль текста модели, автофикс эмодзи/стрелок
   injection-guard/
@@ -575,12 +556,6 @@ extensions/
     index.ts                  # per-command sandbox (bwrap / sandbox-exec)
   gen-speed/
     index.ts                  # бейдж скорости генерации токенов + TTFT (ctx.ui.setStatus)
-  todo/
-    index.ts                  # инструмент todo + однострочный виджет и прокручиваемый оверлей
-  todo-hygiene/
-    index.ts                  # надзор над todo: дубли, clear открытых, одно напоминание за сессию
-  edit-check/
-    index.ts                  # typecheck/lint в конце прогона, ошибки — модели
   subagents/
     index.ts                  # родитель: инструменты, watch, виджет, steer, handoff
     child.ts                  # дочернее: agent_done/agent_ping, снапшоты активности
