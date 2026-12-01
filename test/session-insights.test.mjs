@@ -45,9 +45,22 @@ const LOG_LINE = 'ERROR: connection to database server failed, too many connecti
 const RULE_LINE = 'не пиши откаты в git history, делай revert commit';
 const FACT_LINE = 'деплой рпд идёт в под gitlab-runner-sima-01 в namespace ci-sima';
 
+// Даты фикстуры привязаны к текущей дате. Окна в скриптах считаются от «сейчас»,
+// и абсолютные даты протухали бы вместе с календарём: через месяц после написания
+// 30-дневное окно probe и surface начало откусывать фикстуры, тесты падали без
+// изменения кода. Сдвиг кратен суткам, поэтому время в сутках (10:00Z) сохраняется:
+// «2026-11-01» фикстуры всегда лежит 28 дней назад, «2026-11-30» — позавчера: запас до 30-дневного окна.
+const DAY_MS = 86_400_000;
+const FIX0_UTC = Date.UTC(2026, 10, 1);
+const TODAY_UTC = Date.now() - (Date.now() % DAY_MS);
+const FIX_SHIFT = TODAY_UTC - 28 * DAY_MS - FIX0_UTC;
+const iso = (s) => new Date(Date.parse(s) + FIX_SHIFT).toISOString();
+// дата-разделитель для --started-since в той же сдвинутой шкале
+const isoDay = (s) => iso(`${s}T00:00:00.000Z`).slice(0, 10);
+
 function sessionFile(name, opts = {}) {
 	const id = opts.id ?? name;
-	const ts = opts.ts ?? "2026-11-20T10:00:00.000Z";
+	const ts = opts.ts ?? iso("2026-11-20T10:00:00.000Z");
 	const ms = Date.parse(ts);
 	const records = [{ type: "session", id, cwd: opts.cwd ?? SESSION_CWD, timestamp: ts }];
 	let seq = 0;
@@ -130,7 +143,7 @@ function sessionFile(name, opts = {}) {
 for (let i = 0; i < 12; i++) {
 	sessionFile(`s${String(i).padStart(2, "0")}`, {
 		id: `0000000${i}-0000-0000-0000-00000000000${i}`,
-		ts: `2026-11-${String(1 + (i % 20)).padStart(2, "0")}T10:00:00.000Z`,
+		ts: iso(`2026-11-${String(1 + (i % 20)).padStart(2, "0")}T10:00:00.000Z`),
 		tokens: 1000 * (i + 1),
 		rule: i % 3 === 0 ? 2 : 1,
 		log: i % 2 === 0,
@@ -151,7 +164,7 @@ for (let i = 0; i < 12; i++) {
 // попадать не обязан, а с --with-subagents обязан стать в отдельную таблицу
 sessionFile("s98-child", {
 	id: "00000098-0000-0000-0000-000000000098",
-	ts: "2026-11-20T11:00:00.000Z",
+	ts: iso("2026-11-20T11:00:00.000Z"),
 	tokens: 400,
 	sub: "child",
 	extraTool: "childtool", 
@@ -159,7 +172,7 @@ sessionFile("s98-child", {
 
 sessionFile("s99-auto", {
 	id: "00000099-0000-0000-0000-000000000099",
-	ts: "2026-11-12T10:00:00.000Z",
+	ts: iso("2026-11-12T10:00:00.000Z"),
 	tokens: 500,
 	automation: true,
 	rule: 1,
@@ -707,7 +720,7 @@ await check("tools: --edit-miss считает хинт и следующий в
 
 await check("tools: --started-since режет окно по дате начала, а не по активности", () => {
 	const all = JSON.parse(run("tools.py", ["--since", "60d", "--json"]));
-	const cut = JSON.parse(run("tools.py", ["--since", "60d", "--started-since", "2026-11-06", "--json"]));
+	const cut = JSON.parse(run("tools.py", ["--since", "60d", "--started-since", isoDay("2026-11-06"), "--json"]));
 	assert(all.sessions === 12 && cut.sessions === 7, `all=${all.sessions} cut=${cut.sessions}`);
 	const auto = JSON.parse(run("tools.py", ["--since", "60d", "--all", "--json"]));
 	assert(auto.sessions === 13, `tools --all sessions=${auto.sessions}`);
@@ -717,10 +730,10 @@ await check("tools: --started-since режет окно по дате начал
 });
 
 await check("tools: --started-since принят и остальными скриптами", () => {
-	const ins = JSON.parse(run("insights.py", ["--since", "60d", "--started-since", "2026-11-06", "--json"]));
+	const ins = JSON.parse(run("insights.py", ["--since", "60d", "--started-since", isoDay("2026-11-06"), "--json"]));
 	assert(ins.totals.sessions === 7, `insights sessions=${ins.totals.sessions}`);
 	const pr = JSON.parse(run("probe.py", ["--kind", "text", "--pattern", "Could not find edits",
-		"--since", "60d", "--started-since", "2026-11-06", "--json"]));
+		"--since", "60d", "--started-since", isoDay("2026-11-06"), "--json"]));
 	assert(pr.sessions === 7 && pr.hits > 0, JSON.stringify(pr));
 });
 
