@@ -137,14 +137,17 @@ def agents_md_files(project_cwds: list[str] | None = None) -> list[dict]:
     return sorted(out, key=lambda e: -e["chars"])
 
 
-def skill_usage(since: str) -> tuple[dict, list]:
+def skill_usage(since: str, started_since: str | None = None) -> tuple[dict, list]:
     """({имя: {auto, explicit, sessions}}, summaries). Сколько раз скилл реально
     открывали: два способа загрузки — авто (read на SKILL.md) и явный `/скилл`
     (инжект тела). Без этой колонки «что вычеркнуть» угадывается.
     """
     usage: dict[str, dict] = {}
     try:
-        summaries = S.load_summaries(S.Filters(since=S.parse_when(since)))
+        f = S.Filters(since=S.parse_when(since))
+        if started_since:
+            f.started_since = S.parse_when(started_since)
+        summaries = S.load_summaries(f)
     except Exception:
         return {}, []
 
@@ -254,6 +257,8 @@ def main() -> int:
     p.add_argument("--add", type=int, metavar="CHARS",
                    help="оценить marginal cost правила из CHARS символов")
     p.add_argument("--since", default="30d", help="окно для оценки частоты (default 30d)")
+    p.add_argument("--started-since", metavar="WHEN",
+                   help="окно по дате начала сессии (дата коммита), а не по активности")
     p.add_argument("--projects", action="store_true",
                    help="добавить AGENTS.md проектов, встреченных в сессиях")
     p.add_argument("--no-usage", action="store_true",
@@ -265,12 +270,13 @@ def main() -> int:
     usage = None
     summaries = []
     if not args.no_usage:
-        usage, summaries = skill_usage(args.since)
+        usage, summaries = skill_usage(args.since, args.started_since)
         window_sessions = len(summaries)
     if args.projects or (args.add and not summaries):
         try:
             summaries = summaries or S.load_summaries(S.Filters.from_args(type("A", (), {
-                "since": args.since, "until": None, "cwd": [], "min_cost": None,
+                "since": args.since, "until": None, "started_since": args.started_since,
+                "cwd": [], "min_cost": None,
                 "errors_only": False, "all": False})()))
         except Exception:
             summaries = []

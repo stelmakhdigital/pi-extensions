@@ -131,6 +131,8 @@ def main() -> int:
     p.add_argument("--pattern", required=True, help="regex по тексту / команде / пути")
     p.add_argument("--since", default="30d")
     p.add_argument("--until")
+    p.add_argument("--started-since", metavar="WHEN",
+                   help="окно по дате начала сессии (дата коммита), а не по активности")
     p.add_argument("--cwd", action="append", default=[], metavar="SUBSTR")
     p.add_argument("--min-cost", type=float)
     p.add_argument("--errors-only", action="store_true")

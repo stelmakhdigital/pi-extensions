@@ -389,10 +389,17 @@ def summarize_session(path: Path) -> Optional[SessionSummary]:
 class Filters:
     since: Optional[datetime] = None
     until: Optional[datetime] = None
+    # Окно «по коду», а не «по активности»: `since` считает по последней
+    # активности, поэтому в него попадают сессии, начатые на прошлой версии
+    # плагина, и месячная частота смешивает разные сборки guard'ов.
+    # started_since отсекает по дате начала сессии (обычно — по дате коммита).
+    started_since: Optional[datetime] = None
     cwd_substrs: list = field(default_factory=list)
     min_cost: Optional[float] = None
     errors_only: bool = False
-    include_subagents: bool = True
+    # дети — только по явному флагу скрипта (--with-subagents): deep-пути это и
+    # снапшоты .safe-compact/raw.jsonl, то есть дубликат той же сессии
+    include_subagents: bool = False
     include_automation: bool = False
 
     def matches(self, s: SessionSummary) -> bool:
@@ -403,6 +410,9 @@ class Filters:
         last = s.last_at or s.started_at
         if self.since and last and last < self.since:
             return False
+        if self.started_since:
+            if not s.started_at or s.started_at < self.started_since:
+                return False
         if self.until and s.started_at and s.started_at > self.until:
             return False
         if self.cwd_substrs:
@@ -422,10 +432,15 @@ class Filters:
         f = cls()
         f.since = parse_when(args.since) if getattr(args, "since", None) else None
         f.until = parse_when(args.until) if getattr(args, "until", None) else None
+        f.started_since = (parse_when(args.started_since)
+                           if getattr(args, "started_since", None) else None)
         f.cwd_substrs = list(getattr(args, "cwd", []) or [])
         f.min_cost = getattr(args, "min_cost", None)
         f.errors_only = bool(getattr(args, "errors_only", False))
         f.include_automation = bool(getattr(args, "all", False))
+        # дети (deep-пути: снапшоты .safe-compact, вложенные транскрипты) — только
+        # по явному флагу: иначе дубликат сессии считается отдельной сессией
+        f.include_subagents = bool(getattr(args, "with_subagents", False))
         return f
 
 

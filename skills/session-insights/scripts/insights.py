@@ -655,6 +655,10 @@ def main() -> int:
     p.add_argument("--since", default="30d", metavar="WHEN",
                    help="7d/2w/ISO-дата (default 30d)")
     p.add_argument("--until", metavar="WHEN")
+    p.add_argument("--started-since", metavar="WHEN",
+                   help="отсечь сессии, начатые раньше даты (обычно дата коммита, "
+                        "изменившего поведение): --since считает по последней "
+                        "активности и смешивает сборки плагина")
     p.add_argument("--cwd", action="append", default=[], metavar="SUBSTR",
                    help="Подстрока в cwd, повторяемо")
     p.add_argument("--min-cost", type=float, metavar="USD")
@@ -668,8 +672,12 @@ def main() -> int:
     args = p.parse_args()
 
     filters = S.Filters.from_args(args)
+    # автоматические сессии снимаем здесь, а не фильтром: иначе `skipped` всегда
+    # ноль, и digest не знает, сколько автоматических сессий убрали из окна.
+    # --all = «вместе с автоматическими», а не «только автоматические»
+    filters.include_automation = True
     all_summaries = S.load_summaries(filters)
-    summaries = [s for s in all_summaries if s.is_automation] if args.all else \
+    summaries = all_summaries if args.all else \
         [s for s in all_summaries if not s.is_automation]
     skipped = len(all_summaries) - len(summaries)
     if not summaries:

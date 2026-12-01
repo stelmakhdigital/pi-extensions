@@ -51,22 +51,28 @@ function sessionFile(name, opts = {}) {
 	const ms = Date.parse(ts);
 	const records = [{ type: "session", id, cwd: opts.cwd ?? SESSION_CWD, timestamp: ts }];
 	let seq = 0;
+	let lastId = "c-none";
 	const user = (text, at) => records.push({
 		type: "message",
 		message: { role: "user", timestamp: ms + at, content: [{ type: "text", text }] },
 	});
-	const assistant = (at, usage) => records.push({
-		type: "message",
-		message: {
-			role: "assistant", timestamp: ms + at, model: "test-model", provider: "test",
-			usage: { input: usage.in, output: usage.out, totalTokens: usage.in + usage.out, cost: { total: usage.cost ?? 0 } },
-			content: [{ type: "text", text: "done" }, ...(usage.call ? [{ type: "toolCall", id: `c${seq}`, name: usage.call.name, arguments: usage.call.args }] : [])],
-		},
-	});
+	const assistant = (at, usage) => {
+		// id вызова помечается и живёт до tool_result: в реальном jsonl toolCallId
+		// результата совпадает с id вызова, и tools.py сводит их по этому id
+		if (usage.call) lastId = `c${seq}`;
+		records.push({
+			type: "message",
+			message: {
+				role: "assistant", timestamp: ms + at, model: "test-model", provider: "test",
+				usage: { input: usage.in, output: usage.out, totalTokens: usage.in + usage.out, cost: { total: usage.cost ?? 0 } },
+				content: [{ type: "text", text: "done" }, ...(usage.call ? [{ type: "toolCall", id: lastId, name: usage.call.name, arguments: usage.call.args }] : [])],
+			},
+		});
+	};
 	const toolResult = (at, name2, isError, text) => records.push({
 		type: "message",
 		message: {
-			role: "toolResult", toolCallId: `c${seq}`, toolName: name2, isError,
+			role: "toolResult", toolCallId: lastId, toolName: name2, isError,
 			timestamp: ms + at, content: [{ type: "text", text }],
 		},
 	});
@@ -101,6 +107,12 @@ function sessionFile(name, opts = {}) {
 		assistant(9100, { in: 50, out: 5, call: { name: "read", args: { path: `${opts.skillRead}/SKILL.md` } } });
 		seq++;
 	}
+	if (opts.extraTool) {
+		assistant(9400, { in: 40, out: 5, call: { name: opts.extraTool, args: { path: "child.txt" } } });
+		seq++;
+		toolResult(9450, opts.extraTool, false, "готово");
+	}
+	if (opts.automation) user("You are an extractor for the observation memory. Fold the oldest rows.", 50);
 	if (opts.rule) for (let i = 0; i < opts.rule; i++) user(RULE_LINE + (i ? "" : ""), 100 + i * 10000);
 	if (opts.fact) user(FACT_LINE, 200);
 	if (opts.log) user(`вывод из пода:\n${LOG_LINE}`, 300);
@@ -109,7 +121,9 @@ function sessionFile(name, opts = {}) {
 		user("я же просил не трогать migrations", 500);
 	}
 	assistant(20000, { in: opts.tokens ?? 5000, out: 500 });
-	writeFileSync(join(dir, `${name}_${id}.jsonl`), records.map((r) => JSON.stringify(r)).join("\n") + "\n");
+	const where = opts.sub ? join(dir, opts.sub) : dir;
+	mkdirSync(where, { recursive: true });
+	writeFileSync(join(where, `${name}_${id}.jsonl`), records.map((r) => JSON.stringify(r)).join("\n") + "\n");
 }
 
 // 12 сессий: выборка достаточно большая для representative
@@ -130,6 +144,26 @@ for (let i = 0; i < 12; i++) {
 		readWhole: "/fixtures/proj/src/main.go",
 	});
 }
+
+// 13-я сессия — автоматический прогон (OM-экстрактор): по умолчанию он обязан
+// не попасть ни в один дайджест, а с --all обязаны стать 13
+// ребёнок лежит на уровень глубже — это subagent-путь, в общий дайджест он
+// попадать не обязан, а с --with-subagents обязан стать в отдельную таблицу
+sessionFile("s98-child", {
+	id: "00000098-0000-0000-0000-000000000098",
+	ts: "2026-11-20T11:00:00.000Z",
+	tokens: 400,
+	sub: "child",
+	extraTool: "childtool", 
+});
+
+sessionFile("s99-auto", {
+	id: "00000099-0000-0000-0000-000000000099",
+	ts: "2026-11-12T10:00:00.000Z",
+	tokens: 500,
+	automation: true,
+	rule: 1,
+});
 
 const env = { ...process.env, SESSION_INSIGHTS_ROOT: root, SESSION_INSIGHTS_LEDGER: join(tmp, "ledger.md") };
 function run(script, args) {
@@ -619,6 +653,95 @@ f = S.Filters(since=now - timedelta(days=1))
 print(f.matches(mk(10, 1)), f.matches(mk(0, 1)), f.matches(mk(10, 240)))
 `], { encoding: "utf8", env });
 	assert(out.trim() === "True True False", out.trim());
+});
+
+// ── tools.py ──
+
+await check("insights: автоматическая сессия вне дайджеста, с --all возвращается", () => {
+	const plain = JSON.parse(run("insights.py", ["--since", "60d", "--json"]));
+	const withAuto = JSON.parse(run("insights.py", ["--since", "60d", "--all", "--json"]));
+	assert(plain.totals.sessions === 12, `без --all sessions=${plain.totals.sessions}`);
+	assert(plain.totals.automation_skipped === 1, `automation_skipped=${plain.totals.automation_skipped}`);
+	assert(withAuto.totals.sessions === 13, `с --all sessions=${withAuto.totals.sessions}`);
+	// и в фильтре по проекту флаг не должен обнулять выборку
+	const cwdAuto = JSON.parse(run("insights.py", ["--since", "60d", "--all", "--cwd", "fixtures", "--json"]));
+	assert(cwdAuto.totals.sessions === 13, `--all --cwd sessions=${cwdAuto.totals.sessions}`);
+});
+
+await check("tools: --with-subagents выносит детей в отдельную таблицу", () => {
+	const plain = JSON.parse(run("tools.py", ["--since", "60d", "--json"]));
+	assert(plain.sessions === 12, `без детей sessions=${plain.sessions}`);
+	assert(!plain.tools.childtool, "ребёнок попал в родительскую таблицу");
+	assert(!plain.subagents, `subagents=${JSON.stringify(plain.subagents)}`);
+	const withSub = JSON.parse(run("tools.py", ["--since", "60d", "--with-subagents", "--json"]));
+	assert(withSub.sessions === 12, `с детьми parents=${withSub.sessions}`);
+	assert(withSub.subagents && withSub.subagents.sessions === 1,
+		`subagents=${JSON.stringify(withSub.subagents && withSub.subagents.sessions)}`);
+	assert(withSub.subagents.tools.childtool.calls === 1,
+		JSON.stringify(withSub.subagents.tools.childtool));
+});
+
+await check("tools: таблица по тулзам, вес вывода и классы ошибок на fixtures", () => {
+	const r = JSON.parse(run("tools.py", ["--since", "60d", "--json"]));
+	assert(r.sessions === 12, `sessions=${r.sessions}`);
+	// 3 сессии по 3 промаха edit (i=0,4,8) + 1 блокировка edit-fresh (i=6;
+	// у i=0 guardErrors = 0, то есть ложь, и блок в этой сессии не пишется)
+	assert(r.tools.edit.calls === 10 && r.tools.edit.errors === 10, `edit=${JSON.stringify(r.tools.edit)}`);
+	// readWhole во всех 12 сессиях + чтение SKILL.md в i=0; сессию читает 10
+	// различных short_id (у фикстур id для i=10 и i=11 сходятся на первых 8 символах)
+	assert(r.tools.read.calls === 13 && r.tools.read.errors === 0 && r.tools.read.sessions === 10,
+		`read=${JSON.stringify(r.tools.read)}`);
+	assert(r.tools.bash.calls === 4 && r.tools.bash.err_pct === 100, `bash=${JSON.stringify(r.tools.bash)}`);
+	assert(r.error_classes["edit: блок edit-fresh (не читан / протух)"] === 1, JSON.stringify(r.error_classes));
+	assert(r.tools.read.ms_median !== undefined && r.out_bytes > 0, "нет веса вывода/длительности");
+});
+
+await check("tools: --edit-miss считает хинт и следующий вызов", () => {
+	const md = run("tools.py", ["--since", "60d", "--edit-miss"]);
+	const miss = md.split("### Промах oldText (edit)")[1];
+	assert(miss, "нет секции промаха oldText");
+	assert(/промахов: 9, хинт приложен: 0/.test(miss), miss);
+	assert(/без хинта: 9/.test(miss), miss);
+	assert(/6x повторный edit сразу/.test(miss), miss);
+});
+
+await check("tools: --started-since режет окно по дате начала, а не по активности", () => {
+	const all = JSON.parse(run("tools.py", ["--since", "60d", "--json"]));
+	const cut = JSON.parse(run("tools.py", ["--since", "60d", "--started-since", "2026-11-06", "--json"]));
+	assert(all.sessions === 12 && cut.sessions === 7, `all=${all.sessions} cut=${cut.sessions}`);
+	const auto = JSON.parse(run("tools.py", ["--since", "60d", "--all", "--json"]));
+	assert(auto.sessions === 13, `tools --all sessions=${auto.sessions}`);
+	const empty = spawnSync("python3", [join(SCRIPTS, "tools.py"), "--since", "60d",
+		"--started-since", "2030-01-01"], { encoding: "utf8", env });
+	assert(empty.status === 1, `exit=${empty.status}`);
+});
+
+await check("tools: --started-since принят и остальными скриптами", () => {
+	const ins = JSON.parse(run("insights.py", ["--since", "60d", "--started-since", "2026-11-06", "--json"]));
+	assert(ins.totals.sessions === 7, `insights sessions=${ins.totals.sessions}`);
+	const pr = JSON.parse(run("probe.py", ["--kind", "text", "--pattern", "Could not find edits",
+		"--since", "60d", "--started-since", "2026-11-06", "--json"]));
+	assert(pr.sessions === 7 && pr.hits > 0, JSON.stringify(pr));
+});
+
+await check("sessions: Filters.started_since отсекает и старую живую сессию, и сессию без даты", () => {
+	const out = execFileSync("python3", ["-c", `
+import sys
+from datetime import datetime, timedelta, timezone
+sys.path.insert(0, ${JSON.stringify(SCRIPTS)})
+import sessions as S
+now = datetime.now(timezone.utc)
+def mk(days, hours):
+    s = S.SessionSummary(path=None)
+    s.started_at = None if days is None else now - timedelta(days=days)
+    s.last_at = now - timedelta(hours=hours)
+    return s
+f = S.Filters(started_since=now - timedelta(days=3))
+print(f.matches(mk(5, 1)), f.matches(mk(1, 1)), f.matches(mk(None, 1)))
+`], { encoding: "utf8", env });
+	// сессия, начатая 5 дней назад и живая сегодня — отсекается (в этом смысл флага);
+	// без даты начала — тоже, угадывать нечем
+	assert(out.trim() === "False True False", out.trim());
 });
 
 rmSync(tmp, { recursive: true, force: true });
