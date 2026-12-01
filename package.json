@@ -43,6 +43,7 @@
       "extensions/sandbox/index.ts",
       "extensions/gen-speed/index.ts",
       "extensions/todo/index.ts",
+      "extensions/todo-hygiene/index.ts",
       "extensions/edit-check/index.ts"
     ],
     "skills": [

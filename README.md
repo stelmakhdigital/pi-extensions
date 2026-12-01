@@ -23,14 +23,11 @@
 | [sandbox](extensions/sandbox/) | Пер-командная изоляция bash (bwrap / sandbox-exec), fail-closed | `/sandbox status\|on <dev\|untrusted\|vm\|off>\|test\|forget`, `--sandbox-level`, файл `.sandbox` в проекте |
 | [gen-speed](extensions/gen-speed/) | Бейдж скорости генерации и TTFT | всегда включено |
 | [todo](extensions/todo/) | Живой чек-лист сессии: инструмент `todo` (add с `beforeId`, toggle, move) + виджет над редактором; в оверлее правится без модели (`a` новая задача, `d` убрать, `c` очистить, `-`/`+` или `Shift+↑↓` двигать пункт); заброшенный план тускнеет и исчезает | `/todos`, `/todos clear` |
-| [todo-hygiene](extensions/todo-hygiene/) | Надзор над `todo`: блок точных дублей add, предупреждение «похоже на #N», блок `clear` при открытых пунктах (повтор = подтверждение), сводка «открыто N из M» и одно напоминание за сессию в конце хода | вне манифеста: файл `~/.pi/agent/extensions/todo-hygiene.ts` (см. README расширения) |
+| [todo-hygiene](extensions/todo-hygiene/) | Надзор над `todo`: блок точных дублей add, предупреждение «похоже на #N», блок `clear` при открытых пунктах (повтор = подтверждение), сводка «открыто N из M» и одно напоминание за сессию в конце хода | всегда включено (идёт в `pi.extensions` после `todo`; команды нет), выкл. фильтром `extensions/todo-hygiene/*` или `pi --no-extensions` |
 | [edit-check](extensions/edit-check/) | Проверка в конце прогона, ошибки — обратно модели. Команда: `.edit-check.json` → npm `typecheck`/… → `tsc --noEmit` → `go vet ./...` (по `go.mod`) → `ruff check .` (по `pyproject.toml`/`requirements.txt`); бинарь ищется в PATH, ничего не ставится | `/edit-check` (проверить сейчас), `/edit-check off`, `.edit-check.json` |
 
 Порядок строк — порядок загрузки, он значим (см. [Порядок загрузок](#порядок-загрузок)).
 Подробности — в README каждого расширения (ссылка в таблице) и в разделах ниже.
-Исключение — `todo-hygiene`: он намеренно не вписан в `pi.extensions` (иначе
-грузился бы дважды, и напоминания с подтверждениями жили бы в двух экземплярах)
-и ставится отдельным файлом в `~/.pi/agent/extensions/`.
 
 ## Yolo: автономный запуск без вопросов
 
@@ -108,6 +105,9 @@ glob `*`; `redact` — `off`/`bash`/`all`; `redactAllow` — значения-ф
 - `sandbox` — последним из тех, кто меняет bash-команду: guard'ы обязаны
   разбирать сырую команду, а не обёртку `bwrap`/`sandbox-exec`.
 - `edit-check` последним — ему нужен чистый `tool_result`.
+- `todo-hygiene` сразу после `todo` — он висит над его `tool_call`/`tool_result`
+  и пересобирает список из его результатов; с остальными порядок не конфликтует,
+  рядом он держится, чтобы манифест читался по паре «инструмент — надзор».
 
 Следствия порядка закрыты явными мостами, а не угадыванием по тексту:
 
@@ -202,10 +202,8 @@ pi update --extensions   # обновить пакеты (подтянет ак�
 | subagents | `extensions/subagents/*` |
 | gen-speed | `extensions/gen-speed/*` |
 | todo | `extensions/todo/*` |
+| todo-hygiene | `extensions/todo-hygiene/*` |
 | edit-check | `extensions/edit-check/*` |
-
-todo-hygiene в этих фильтрах не участвует: он не из манифеста, а отдельным файлом
-в пользовательском каталоге расширений (см. [README расширения](extensions/todo-hygiene/README.md)).
 
 Далее — пример для каждого (глобальные настройки `~/.pi/agent/settings.json`).
 
@@ -581,7 +579,6 @@ extensions/
     index.ts                  # инструмент todo + однострочный виджет и прокручиваемый оверлей
   todo-hygiene/
     index.ts                  # надзор над todo: дубли, clear открытых, одно напоминание за сессию
-                              # (вне pi.extensions: ставится файлом в ~/.pi/agent/extensions/)
   edit-check/
     index.ts                  # typecheck/lint в конце прогона, ошибки — модели
   subagents/
