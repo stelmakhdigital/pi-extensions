@@ -114,13 +114,18 @@ async function wakeLazy(page, steps) {
  */
 async function shotElementHandle(page) {
 	return page.evaluateHandle(() => {
+		// Превью в сетке — тоже «самый большой рисунок», но брать его вместо сетки глупо:
+		// берём элемент, только если это сам шот, а не одна карточка из галереи.
+		const min = window.innerWidth * window.innerHeight * 0.3;
 		let best = null;
 		let area = 0;
 		for (const el of document.querySelectorAll("img, video")) {
 			const box = el.getBoundingClientRect();
 			const loaded = el.tagName === "IMG" ? el.complete && el.naturalWidth > 400 : true;
 			if (!loaded || box.width < 300 || box.height < 200) continue;
-			if (box.width * box.height > area) {
+			const box2 = box.width * box.height;
+			if (box2 < min) continue;
+			if (box2 > area) {
 				area = box.width * box.height;
 				best = el;
 			}
