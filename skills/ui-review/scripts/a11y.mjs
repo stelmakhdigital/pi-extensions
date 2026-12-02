@@ -5,7 +5,7 @@
  * Запуск:
  *   node a11y.mjs <url> [--widths 375,768,1440] [--out DIR] [--baseline DIR]
  *                       [--click "css,css"] [--wait MS] [--axe PATH] [--diff-threshold 0.12]
- *                       [--dark] [--reduced-motion] [--zoom N] [--json] [--strict]
+ *                       [--dark] [--reduced-motion] [--zoom N] [--json] [--strict] [--sarif out.sarif]
  *
  * Требует playwright (один раз на проект):
  *   npm i -D playwright && npx playwright install chromium
@@ -17,6 +17,7 @@ import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { decodePng, diffImages, encodePng } from "./png-diff.mjs";
+import { sarifDocument } from "./sarif.mjs";
 import { findAxe, launchChromium, loadPlaywright } from "./browser.mjs";
 
 const AXE_CDN = "https://cdn.jsdelivr.net/npm/axe-core@4.10.2/axe.min.js";
@@ -28,13 +29,13 @@ const DEFAULT_THRESHOLD = 0.12;
 function usage(msg) {
 	if (msg) console.error(`a11y.mjs: ${msg}`);
 	console.error(
-		"usage: node a11y.mjs <url> [--widths 375,768,1440] [--out DIR] [--baseline DIR] [--click \"css,css\"] [--wait MS] [--axe PATH] [--diff-threshold 0.12] [--dark] [--reduced-motion] [--zoom N] [--json] [--strict]"
+		"usage: node a11y.mjs <url> [--widths 375,768,1440] [--out DIR] [--baseline DIR] [--click \"css,css\"] [--wait MS] [--axe PATH] [--diff-threshold 0.12] [--dark] [--reduced-motion] [--zoom N] [--json] [--strict] [--sarif out.sarif]"
 	);
 	process.exit(2);
 }
 
 /** Флаги с значением и флаги-переключатели; неизвестное имя — сразу usage, а не « съест следующий аргумент». */
-const VALUE_FLAGS = new Set(["--widths", "--out", "--baseline", "--axe", "--wait", "--click", "--diff-threshold", "--zoom"]);
+const VALUE_FLAGS = new Set(["--widths", "--out", "--baseline", "--axe", "--wait", "--click", "--diff-threshold", "--zoom", "--sarif"]);
 const SWITCH_FLAGS = new Set(["--json", "--strict", "--dark", "--reduced-motion"]);
 
 function parseArgs(argv) {
@@ -55,6 +56,7 @@ function parseArgs(argv) {
 			case "--out": opts.out = value; break;
 			case "--baseline": opts.baseline = value; break;
 			case "--axe": opts.axe = value; break;
+			case "--sarif": opts.sarif = value; break;
 			case "--wait": opts.wait = Number.parseInt(value, 10); break;
 			case "--click": opts.clicks = value.split(",").map((s) => s.trim()).filter(Boolean); break;
 			case "--diff-threshold":
@@ -380,6 +382,54 @@ function report(opts, pages) {
 	return worst.length || invisible || pages.some((p) => p.error) ? 1 : 0;
 }
 
+/**
+ * Те же находки, что в текстовом отчёте, в SARIF 2.1.0 — для code scanning в CI.
+ * У находок рендера нет файла и строки: у уязвимого места адрес страницы, селектор в тексте.
+ */
+function sarifFromPages(opts, pages) {
+	const rules = new Map();
+	const results = [];
+	const add = (ruleId, level, message, description) => {
+		if (!rules.has(ruleId)) rules.set(ruleId, { id: ruleId, shortDescription: description ?? ruleId, level });
+		results.push({ ruleId, level, message, uri: opts.url });
+	};
+	const axeLevel = (impact) => (impact === "critical" || impact === "serious" ? "error" : impact === "moderate" ? "warning" : "note");
+
+	for (const p of pages) {
+		if (p.error) {
+			add("ui/unchecked-width", "error", `${p.width}px не проверено: ${p.error}`, "ширина не проверена прогоном — это не прошедшая проверка");
+			continue;
+		}
+		for (const v of p.violations) {
+			const nodes = v.nodes.map((n) => n.target).join(", ");
+			add(`axe/${v.id}`, axeLevel(v.impact), `${p.width}px: ${v.help}${nodes ? ` — ${nodes}` : ""}`, `axe-core: ${v.id}`);
+		}
+		const f = p.findings;
+		if (!f) continue;
+		const at = (text) => `${p.width}px: ${text}`;
+		if (!f.lang) add("ui/no-html-lang", "warning", at("нет `<html lang>`"), "страница без lang");
+		if (f.hscroll) add("ui/horizontal-scroll", "error", at(`scrollWidth ${f.hscroll} > вьюпорт ${p.width}`), "горизонтальный скролл");
+		for (const o of f.overflow) add("ui/overflow", "error", at(`вылезает за вьюпорт: ${o}`), "элемент шире вьюпорта");
+		for (const t of f.tiny_font) add("ui/tiny-font", "warning", at(`шрифт меньше 12px: ${t}`), "шрифт меньше 12px");
+		for (const t of f.small_target) add("ui/small-target", "warning", at(`кликабельная цель меньше 24px: ${t}`), "цель клика меньше 24px");
+		for (const c of f.contrast) add("ui/contrast", "error", at(`контраст ниже AA: ${c}`), "контраст ниже AA по WCAG");
+		for (const i of f.broken_img) add("ui/broken-img", "warning", at(`не загрузилась картинка: ${i}`), "картинка не загрузилась");
+		for (const l of f.dead_link) add("ui/dead-link", "warning", at(`ссылка без назначения: ${l}`), "ссылка без назначения");
+		for (const z of f.deep_z) add("ui/deep-z", "note", at(`z-index больше 1000: ${z}`), "z-index вне шкалы");
+		for (const n of f.non_swappable) add("ui/media-no-size", "note", at(`медиа без размеров и aspect-ratio: ${n}`), "медиа без размеров — нижний контент отсекается");
+		if (f.fonts.failed) add("ui/font-load-error", "warning", at(`шрифтов с ошибкой загрузки: ${f.fonts.failed}`), "веб-шрифт не загрузился");
+		if (f.css.transition_all) add("ui/transition-all", "warning", at(`transition: all в ${f.css.transition_all} правилах`), "transition: all");
+		if (f.css.will_change.length) add("ui/will-change", "note", at(`will-change: ${[...new Set(f.css.will_change)].join(", ")}`), "will-change без адресного слоя");
+		if (!f.css.reduced_motion) add("ui/no-reduced-motion", "warning", at("нет prefers-reduced-motion"), "анимации не отключаются");
+		if (/user-scalable\s*=\s*no|maximum-scale\s*=\s*1/.test(f.viewport)) add("ui/viewport-no-zum", "error", at(`viewport блокирует зум: ${f.viewport}`), "зум заблокирован");
+		for (const h of f.hidden_text ?? []) add("ui/hidden-under-reduced-motion", "error", at(`под prefers-reduced-motion текст невидим: ${h}`), "контент пропал под prefers-reduced-motion");
+		const b = p.baseline;
+		if (b?.changed > 0) add("ui/baseline-changed", "warning", at(`с baseline изменилось ${b.percent.toFixed(2)}% пикселей (${b.changed}), diff: ${b.diffFile}`), "кадр отличается от baseline");
+		else if (b?.sizeDiff) add("ui/baseline-size-diff", "warning", at(`размеры кадра и baseline разные (${b.sizeDiff})`), "побитовое сравнение невозможно");
+	}
+	return sarifDocument({ name: "ui-a11y", informationUri: "https://github.com/stelmakhdigital/pi-extensions" }, [...rules.values()], results);
+}
+
 async function main() {
 	const opts = parseArgs(process.argv.slice(2));
 	mkdirSync(opts.out, { recursive: true });
@@ -435,11 +485,15 @@ async function main() {
 	const invisible = opts.reducedMotion ? pages.reduce((n, p) => n + (p.findings?.hidden_text?.length || 0), 0) : 0;
 	if (opts.json) console.log(JSON.stringify({ url: opts.url, out: opts.out, moderatePlus, unverifiable, pages }, null, 1));
 	else report(opts, pages);
+	if (opts.sarif) {
+		writeFileSync(opts.sarif, JSON.stringify(sarifFromPages(opts, pages), null, 2));
+		if (!opts.json) console.log(`SARIF: ${opts.sarif}`);
+	}
 	// Непроверившаяся ширина валит прогон всегда: «не увидели» не бывает успешным исходом.
 	process.exit(unverifiable || invisible || (opts.strict && moderatePlus > 0) ? 1 : 0);
 }
 
-export { parseArgs, probe, report, runAxe, worstViolations };
+export { parseArgs, probe, report, runAxe, sarifFromPages, worstViolations };
 
 if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {
 	await main();

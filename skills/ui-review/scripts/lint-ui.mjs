@@ -8,14 +8,18 @@
  * на текущем состоянии. Заодно работает без браузера.
  *
  * Запуск:
- *   node lint-ui.mjs [путь или url] [--json] [--strict] [--rule-allow id,id]
+ *   node lint-ui.mjs [путь или url] [--json] [--strict] [--rule-allow id,id] [--sarif out.sarif]
+ *
+ * --sarif пишет отчёт в SARIF 2.1.0 (GitHub code scanning, GitLab SAST). Exit-коды:
+ * 0 — замечания есть, но не в --strict; 1 — в --strict есть fail; 2 — неверная цель или флаги.
  *
  * Правила не абсолютны: у части есть честные причины (например transition: all
  * в демке или физические отступы в проекте без RTL). Строку можно отключить комментарием:
  *   // ui-lint-disable no-100vw
  */
-import { lstatSync, readFileSync, readdirSync, existsSync } from "node:fs";
+import { lstatSync, readFileSync, readdirSync, existsSync, writeFileSync } from "node:fs";
 import { join, extname, relative, resolve } from "node:path";
+import { sarifDocument } from "./sarif.mjs";
 
 const SOURCE_EXT = new Set([".html", ".htm", ".css", ".scss", ".sass", ".less", ".jsx", ".tsx", ".js", ".ts", ".vue", ".svelte", ".astro"]);
 const STYLE_EXT = new Set([".css", ".scss", ".sass", ".less"]);
@@ -59,11 +63,16 @@ const RULES = [
 	{ id: "no-hard-offset-shadow", level: "warn", exts: STYLE_EXT, re: /box-shadow\s*:[^;\n]*\b\d+px\s+\d+px\s+0(?:px)?\b/, msg: "offset-тень с нулевым размытием — костюм, а не система глубны; у тени должны быть смещение и мягкое размытие" },
 	{ id: "no-kicker-label", level: "warn", exts: TEMPLATE_EXT, re: /class(?:Name)?\s*=\s*["'`][^"'`]*\b(kicker|eyebrow|overline)\b/i, msg: "kicker/eyebrow над заголовком: заголовок весёт сам, лейбл сверху — признак генерации" },
 	{ id: "no-system-display-face", level: "warn", exts: STYLE_EXT, re: /font-family\s*:[^;\n]*\b(?:Impact|Haettenschweiler|Arial Black|Franklin Gothic Bold)\b/i, msg: "системный display-шрифт как голос заголовков: на странице со своим языком нужна своя гарнитура (self-host)" },
+	// ── дефолты генерации, названные значениями (список Anthropic frontend-design) ──
+	{ id: "no-cream-clay-palette", level: "warn", exts: SOURCE_EXT, re: /#(?:f4f1ea|f3efe6|f5f0e6|f7f3ea|efe9dd|faf6ee|d97757|c96f4a|cc785c|e07a5f)\b/i, msg: "кремовый фон + терракотовый акцент — самый растиражированный пресет генерации; палитра берётся из предмета экрана, а не из пресета" },
+	{ id: "no-acid-on-near-black", level: "warn", exts: SOURCE_EXT, re: /#(?:0a0a0a|0b0b0b|0d0d0d|101010|121212)\b[^\n]*#(?:[0-9a-f]{0,2}(?:ff33aa|39ff14|ccff00|ff4d3d)|d4ff3f)|#(?:d4ff3f|39ff14|ccff00|ff33aa)\b[^\n]*#(?:0a0a0a|0b0b0b|0d0d0d|101010|121212)/i, msg: "почти чёрный фон с одним кислотным акцентом — второй по распространённости пресет генерации; нейтральная шкала обязана нести вес сама" },
+	{ id: "no-arrow-cta", level: "warn", exts: TEMPLATE_EXT, re: /<(?:a|button)\b[^>]*>[^<>]*(?:[→➜⟶]|&rarr;)/i, msg: "стрелка в конце текста ссылки/кнопки: назначение уже в тексте, стрелка — декор из шаблона" },
+	{ id: "no-mono-data-label", level: "warn", exts: SOURCE_EXT, re: /font-family\s*:[^;\n]*(?:\bmono\b|menlo|consolas|monaco|space mono|ibm plex mono|jetbrains mono)|[^-\w\"']font-mono(?![\w-])/i, msg: "моноширинный шрифт для «данных» как отсылка к техно-эстетике: числам нужен tabular-nums у основного шрифта; --rule-allow, если это настоящий код, лог или терминал" },
 ];
 
 function usage(msg) {
 	if (msg) console.error(`lint-ui.mjs: ${msg}`);
-	console.error('usage: node lint-ui.mjs [path] [--json] [--strict] [--rule-allow id,id]');
+	console.error('usage: node lint-ui.mjs [path] [--json] [--strict] [--rule-allow id,id] [--sarif out.sarif]');
 	process.exit(2);
 }
 
@@ -74,6 +83,10 @@ function parseArgs(argv) {
 		const flag = args.shift();
 		if (flag === "--json") { opts.json = true; continue; }
 		if (flag === "--strict") { opts.strict = true; continue; }
+		if (flag === "--sarif") {
+			opts.sarif = args.shift() ?? usage("--sarif требует путь к файлу");
+			continue;
+		}
 		if (flag === "--rule-allow") {
 			const value = args.shift() ?? usage("--rule-allow требует значения");
 			for (const id of value.split(",")) opts.allow.add(id.trim());
@@ -173,6 +186,29 @@ if (opts.json) {
 	if (findings.length > 60) console.log(`... ещё ${findings.length - 60} не показаны: --json или целься в каталог поуже`);
 	if (!findings.length) console.log("замечаний нет");
 	console.log("\nЛимт смотрит на код и не заменяет a11y.mjs: состояние, переполнение и контраст считаются в браузере.");
+}
+
+if (opts.sarif) {
+	const byId = new Map(RULES.map((r) => [r.id, r]));
+	const ids = [...new Set(findings.map((f) => f.rule))];
+	const rules = ids.map((id) => ({
+		id,
+		shortDescription: byId.get(id)?.msg ?? findings.find((f) => f.rule === id)?.msg ?? id,
+		level: (byId.get(id)?.level ?? (findings.find((f) => f.rule === id)?.level ?? "warn")) === "fail" ? "error" : "warning",
+	}));
+	const sarif = sarifDocument(
+		{ name: "ui-lint", informationUri: "https://github.com/stelmakhdigital/pi-extensions" },
+		rules,
+		findings.map((f) => ({
+			ruleId: f.rule,
+			level: f.level === "fail" ? "error" : "warning",
+			message: `${f.msg} — ${f.text}`,
+			file: f.file,
+			line: f.line,
+		}))
+	);
+	writeFileSync(opts.sarif, JSON.stringify(sarif, null, 2));
+	console.log(`SARIF: ${opts.sarif} (правил ${rules.length}, находок ${findings.length})`);
 }
 
 process.exit(opts.strict && findings.some((f) => f.level === "fail") ? 1 : 0);

@@ -110,6 +110,9 @@ check("ui-design: план, референсы, preflight и анти-шабло
 		"Настроение:",
 		"Якорь:",
 		"2.5",
+		// правки человека должны оседать в DESIGN.md, а не переделываться следующей сессией
+		"Правила из правок",
+		"Шаг 6",
 	]) {
 		assert(text.includes(needle), `в скилле нет про ${needle}`);
 	}
@@ -126,6 +129,9 @@ check("ui-design/движение: носитель по задаче, reduced-m
 		"IntersectionObserver",
 		"INP",
 		"Scroll reveal",
+		// две отдельные операции с своим входом, а не только «спроектировать движение»
+		"Вычистить лишнее",
+		"Починить дроп-кадры",
 	]) {
 		assert(text.includes(needle), `в скилле нет про ${needle}`);
 	}
@@ -261,6 +267,30 @@ check("backend-review: манифест, делегирование метода
 	assert(/не менять|только отч\u00ebт/.test(text), "нет ограничения «без правок»");
 	for (const needle of ["миграц", "индекс", "идемпот", "таймзон", "стектрейс", "сломает текущих", "go.mod", "генератор", "nullable"]) {
 		assert(text.includes(needle), `в чеклисте нет про ${needle}`);
+	}
+});
+
+check("refactor: манифест, делегирование метода, сохранение поведения", () => {
+	const skills = JSON.parse(read("package.json")).pi.skills;
+	assert(skills.includes("skills/refactor"), "refactor нет в pi.skills");
+	assert(existsSync(join(repo, "skills", "refactor", "SKILL.md")), "нет skills/refactor/SKILL.md");
+	const meta = frontmatter(read("skills", "refactor", "SKILL.md"));
+	assert(meta.name === "refactor", `name=${meta.name}`);
+	assert((meta.description || "").length > 60, "description слишком короткий для роутинга");
+	const text = skillText("refactor");
+	// метод и формат находок живут в ponytail-review — здесь только специфика правки готового кода
+	assert(text.includes("ponytail-review"), "нет ссылки на ponytail-review");
+	assert(text.includes("ponytail-audit"), "нет роутинга на ponytail-audit для репы целиком");
+	for (const needle of [
+		"до** первой правки", // поведение фиксируется прогоном до правки
+		"текущее поведение", // при отсутствии покрытия сначала characterization-тест
+		"два прогона", // аудит AI-шума и чистка раздельно
+		"спекулятивные абстракции",
+		"Публичные контракты",
+		"пакетами по риску",
+		"Lockfile",
+	]) {
+		assert(text.includes(needle), `в скилле нет про ${needle}`);
 	}
 });
 
@@ -499,6 +529,8 @@ check("parseArgs: ширины, клики, строгий режим", () => {
 	assert(mod.parseArgs(["http://a", "--diff-threshold", "0.4"]).threshold === 0.4, "порог не применился");
 	const cond = mod.parseArgs(["http://a", "--dark", "--reduced-motion", "--zoom", "2"]);
 	assert(cond.dark === true && cond.reducedMotion === true && cond.zoom === 2, `dark/reduced-motion/zoom=${JSON.stringify(cond)}`);
+	// флаг с значением обязан дожить до opts: silently проглоченный --sarif даёт «успех без отчёта»
+	assert(mod.parseArgs(["http://a", "--sarif", "out/report.sarif"]).sarif === "out/report.sarif", "--sarif не попал в opts");
 });
 
 check("--zoom вне (1..4] отклоняется", () => {
@@ -572,6 +604,64 @@ check("report: нарушения, поломки вёрстки и --strict п�
 	assert(text.includes("[minor] landmark"), "minor должен оставаться в отчёте");
 });
 
+check("a11y: sarifFromPages отдаёт находки рендера в SARIF 2.1.0", () => {
+	const pages = [
+		{ width: 375, error: "net::ERR_CONNECTION_REFUSED", violations: [] },
+		{
+			width: 1440,
+			violations: [
+				{ impact: "critical", id: "image-alt", help: "alt обязателен", nodes: [{ target: "img", summary: "" }] },
+				{ impact: "minor", id: "landmark", help: "landmark желателен", nodes: [] },
+			],
+			findings: {
+				lang: "",
+				hscroll: 1500,
+				overflow: ["div.card 1500px при вьюпорте 1440px"],
+				tiny_font: ["span.hint 11px"],
+				small_target: [],
+				contrast: ['"Подпись" 3.10:1 при нужных 4.5:1 — span.hint'],
+				contrast_checked: 10,
+				contrast_skipped: { disabled: 0, фон: 0 },
+				broken_img: [],
+				dead_link: [],
+				deep_z: [],
+				non_swappable: [],
+				fonts: { loaded: 1, failed: 1, families: [], no_display_swap: 0 },
+				css: { transition_all: 1, will_change: [], reduced_motion: false, contrast_media: false },
+				hidden_text: [],
+				viewport: "width=device-width, user-scalable=no",
+			},
+			screenshot: "ui-review/run/1440.png",
+			baseline: { changed: 12, percent: 0.5, diffFile: "ui-review/run/1440-diff.png" },
+		},
+	];
+	const doc = mod.sarifFromPages({ url: "http://localhost:3000" }, pages);
+	assert(doc.version === "2.1.0" && doc.runs.length === 1, "не SARIF 2.1.0");
+	const driver = doc.runs[0].tool.driver;
+	const ids = driver.rules.map((r) => r.id);
+	for (const id of [
+		"axe/image-alt",
+		"ui/unchecked-width",
+		"ui/contrast",
+		"ui/no-html-lang",
+		"ui/horizontal-scroll",
+		"ui/viewport-no-zum",
+		"ui/baseline-changed",
+	]) {
+		assert(ids.includes(id), `нет правила ${id}`);
+	}
+	assert(driver.rules.every((r) => r.shortDescription.text), "правило без описания");
+	const results = doc.runs[0].results;
+	assert(results.every((r) => ids.includes(r.ruleId)), "результат ссылается на необъявленное правило");
+	assert(results.every((r) => r.locations[0].physicalLocation.artifactLocation.uri === "http://localhost:3000"), "у находки рендера нет адреса страницы");
+	const byRule = (id) => results.find((r) => r.ruleId === id);
+	assert(byRule("axe/image-alt")?.level === "error", "critical обязан быть error");
+	assert(byRule("axe/landmark")?.level === "note", "minor обязан быть note");
+	// непроверенная ширина — ошибка, а не отсутствующий результат: зелёный отчёт из-за неподнятого сервера недопустим
+	assert(byRule("ui/unchecked-width")?.level === "error", "непроверенная ширина не error");
+	assert(byRule("ui/contrast")?.level === "error", "контраст ниже AA не error");
+});
+
 // ── lint-ui.mjs: статические правила по исходникам ──
 
 check("lint-ui: находит заведомые поломки и слушается ui-lint-disable", () => {
@@ -590,6 +680,9 @@ check("lint-ui: находит заведомые поломки и слушае
 			".pad { margin-left: 8px; }",
 			"@media (prefers-color-scheme: dark) { body { background: #111 } }",
 			"@keyframes fade { from { opacity: 0 } }",
+			".cream { background: #F4F1EA; color: #0b0b0b; }",
+			".clay { color: #D97757; }",
+			".stat { font-family: \"IBM Plex Mono\", monospace; }",
 		].join("\n")
 	);
 	writeFileSync(
@@ -601,6 +694,7 @@ check("lint-ui: находит заведомые поломки и слушае
 			"<button>🚀 Запуск</button>",
 			"<link rel=stylesheet href=https://fonts.googleapis.com/css2?family=Inter>",
 			"@font-face{font-family:X;src:url(https://cdn.example.com/x.woff2)}",
+			"<a href=\"/p\">Читать далее →</a>",
 			"<!-- ui-lint-disable no-generic-cta -->",
 			"<button>Подробнее</button>",
 			"</main>",
@@ -627,6 +721,9 @@ check("lint-ui: находит заведомые поломки и слушае
 		"no-physical-props",
 		"no-dark-theme-without-color-scheme",
 		"no-kicker-label",
+		"no-cream-clay-palette",
+		"no-arrow-cta",
+		"no-mono-data-label",
 	]) {
 		assert(r.stdout.includes(`[${id}]`), `нет правила ${id}`);
 	}
@@ -647,6 +744,35 @@ check("lint-ui: находит заведомые поломки и слушае
 	const json = JSON.parse(spawnSync(process.execPath, [LINT, join(dir, "src"), "--json"], { encoding: "utf8" }).stdout);
 	assert(json.files === 2 && json.findings.length > 0, `json: ${JSON.stringify(json).slice(0, 120)}`);
 	assert(json.findings.every((f) => f.rule && f.file && f.line > 0), "в json не хватает полей");
+});
+
+check("lint-ui: --sarif отдаёт те же находки в SARIF 2.1.0 и не меняет exit-код", () => {
+	const dir = mkdtempSync(join(tmpdir(), "ui-lint-sarif-"));
+	mkdirSync(join(dir, "src"), { recursive: true });
+	writeFileSync(join(dir, "src", "a.css"), [".hero { transition: all .3s; }", ".pad { padding-left: 8px; }"].join("\n"));
+	const sarifFile = join(dir, "lint.sarif");
+	const run = spawnSync(process.execPath, [LINT, join(dir, "src"), "--sarif", sarifFile], { encoding: "utf8" });
+	assert(run.status === 0, `exit=${run.status}: ${run.stderr.slice(0, 150)}`);
+	assert(/SARIF:/.test(run.stdout), "в выводе не назван путь отчёта");
+	const doc = JSON.parse(readFileSync(sarifFile, "utf8"));
+	assert(doc.version === "2.1.0" && doc.runs.length === 1, `не SARIF 2.1.0: ${doc.version}`);
+	const driver = doc.runs[0].tool.driver;
+	assert(driver.name === "ui-lint", `tool=${driver.name}`);
+	const ids = driver.rules.map((r) => r.id);
+	assert(ids.includes("no-transition-all") && ids.includes("no-physical-props"), `правил нет: ${ids}`);
+	assert(driver.rules.every((r) => r.shortDescription.text), "правило без описания");
+	const results = doc.runs[0].results;
+	assert(results.length > 0 && results.every((r) => ids.includes(r.ruleId)), "результат ссылается на необъявленное правило");
+	assert(results.every((r) => ["error", "warning", "note", "none"].includes(r.level)), "неверный уровень");
+	assert(
+		results.every((r) => r.locations[0].physicalLocation.artifactLocation.uri && r.locations[0].physicalLocation.region.startLine > 0),
+		"в SARIF нет файла или строки"
+	);
+	// уровни: fail → error, warn → warning
+	const failLevel = results.find((r) => r.ruleId === "no-transition-all");
+	assert(failLevel?.level === "error", `no-transition-all обязан быть error, получили ${failLevel?.level}`);
+	const warnLevel = results.find((r) => r.ruleId === "no-physical-props");
+	assert(warnLevel?.level === "warning", `no-physical-props обязан быть warning, получили ${warnLevel?.level}`);
 });
 
 check("lint-ui: ключевой каталог и пустой каталог — exit 2 с объяснением", () => {
@@ -773,6 +899,17 @@ check("e2e: --json отдаёт нарушения и diff в машиночит
 	assert(data.moderatePlus > 0, "moderatePlus пустой");
 	assert(data.pages[0].violations.some((v) => v.id === "image-alt"), "в json нет image-alt");
 	assert(data.pages[0].baseline.changed > 0, "в json нет числа изменённых пикселей");
+});
+
+check("e2e: --sarif пишет отчёт по отрендеренному экрану", () => {
+	const sarifFile = join(tmp, "a11y.sarif");
+	const run = runScript([`file://${pageFile}`, "--widths", "375", "--out", join(tmp, "sarif"), "--wait", "0", "--sarif", sarifFile]);
+	if (skipped(run)) return true;
+	assert(existsSync(sarifFile), `SARIF не записан: ${run.stdout.slice(-200)}`);
+	const doc = JSON.parse(readFileSync(sarifFile, "utf8"));
+	const ids = doc.runs[0].tool.driver.rules.map((r) => r.id);
+	assert(doc.version === "2.1.0" && ids.includes("axe/image-alt"), `в SARIF нет axe/image-alt: ${ids.join(", ")}`);
+	assert(doc.runs[0].results.every((r) => r.message.text.includes("375px")), "в тексте находки нет ширины прогона");
 });
 
 check("e2e: perf.mjs меряет LCP/CLS/TBT и валит --strict при превышении бюджета", () => {
