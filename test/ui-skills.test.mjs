@@ -6,7 +6,8 @@
  * выполняется всегда. Прогон в браузере требует playwright и chromium в проверяемом
  * каталоге: без них печатается skip, и прогон остаётся зелёным (как sandbox без bwrap).
  */
-import { execFileSync, spawnSync } from "node:child_process";
+import { execFileSync, spawn, spawnSync } from "node:child_process";
+import { createServer } from "node:http";
 import { createRequire } from "node:module";
 import { deflateSync } from "node:zlib";
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
@@ -19,7 +20,7 @@ const repo = join(here, "..");
 const SCRIPT = join(repo, "skills", "ui-review", "scripts", "a11y.mjs");
 const LINT = join(repo, "skills", "ui-review", "scripts", "lint-ui.mjs");
 const PERF = join(repo, "skills", "ui-review", "scripts", "perf.mjs");
-const UI_SKILLS = ["ui-review", "ui-design"];
+const UI_SKILLS = ["ui-review", "ui-design", "polish-loop"];
 
 const results = [];
 function check(name, fn) {
@@ -942,6 +943,238 @@ check("e2e: a11y.mjs на незагружаемой странице — НЕ �
 	assert(/НЕ ПРОВЕРЕНО/.test(run.stdout), "нет пометки о непроверенной ширине");
 	assert(run.status === 1, `exit=${run.status}, ждали 1: непроверенный экран не считается чистым`);
 });
+
+check("polish-loop: манифест, intake, планка, судьи, стоп-условия", () => {
+	const skills = JSON.parse(read("package.json")).pi.skills;
+	assert(skills.includes("skills/polish-loop"), "polish-loop нет в pi.skills");
+	const meta = frontmatter(read("skills", "polish-loop", "SKILL.md"));
+	assert(meta.name === "polish-loop", `name=${meta.name}`);
+	assert((meta.description || "").length > 60, "description слишком короткий для роутинга");
+	const text = skillText("polish-loop");
+	for (const needle of [
+		"web_search",
+		"browser_screenshot",
+		"spawn_agent",
+		"refs.mjs",
+		"side-by-side.mjs",
+		"a11y.mjs",
+		"lint-ui.mjs",
+		"ui-design",
+		"ui-review",
+		"ROUNDS.md",
+		"берём:",
+		"мешает +1",
+		"9.0",
+		"compaction",
+		"prefers-reduced-motion",
+	]) {
+		assert(text.includes(needle), `в скилле нет про ${needle}`);
+	}
+	// референсы собираются из проекта, а не сочиняются: источник формулировок и границы разнообразия
+	for (const needle of [
+		"package.json",
+		"DESIGN.md",
+		"архетип",
+		"по-английски",
+		"uimovement.com",
+		"apps.apple.com",
+		"не больше 2 кадров с одного домена",
+		"viewport",
+	]) {
+		assert(text.includes(needle), `в рецепте сбора референсов нет про ${needle}`);
+	}
+	assert(/роадмап|roadmap/.test(text), "нет опоры на документы проекта при формулировке запроса");
+	// калибровка самооценки и стоп без роста балла — ядро цикла, они обязаны быть текстом, а не намёком
+	assert(/калибровк/i.test(text), "нет калибровки самооценки");
+	assert(/два раунда подряд/.test(text), "нет стоп-условия «балл не растёт»");
+	assert(/6-10/.test(text), "нет границы на число референсов");
+	assert(read("skills", "polish-loop", "templates", "ROUNDS.md").includes("Правка раунда"), "в журнале нет поля «правка раунда»");
+});
+
+// ── polish-loop: скрипты ──
+
+const REFS = join(repo, "skills", "polish-loop", "scripts", "refs.mjs");
+const SXS = join(repo, "skills", "polish-loop", "scripts", "side-by-side.mjs");
+const runRefs = (args) => spawnSync(process.execPath, [REFS, ...args], { encoding: "utf8" });
+const runSxs = (args) => spawnSync(process.execPath, [SXS, ...args], { encoding: "utf8" });
+
+check("refs.mjs: аргументы — usage и exit 2", () => {
+	for (const [args, re] of [
+		[[], /usage/],
+		[["--nope"], /usage/],
+		[["example.com"], /http\(s\)/],
+		[["https://x.test", "--nope"], /неизвестный флаг/],
+		[["https://x.test", "--widths", "abc"], /--widths/],
+		[["https://x.test", "--timeout", "10"], /--timeout/],
+		[["https://x.test", "--max-views", "0"], /--max-views/],
+		[["https://x.test", "--settle"], /нужно значение/],
+	]) {
+		const r = runRefs(args);
+		assert(r.status === 2 && re.test(r.stderr), `${args.join(" ")}: exit=${r.status} ${r.stderr.slice(0, 120)}`);
+	}
+});
+
+check("side-by-side.mjs: пары, битые пути, значения флагов", () => {
+	for (const [args, re] of [
+		[[], /usage/],
+		[["--out", "x.png"], /usage/],
+		[["package.json", "--out", "x.png"], /чётное число/],
+		[["package.json", "нет-такого.png", "--out", "x.png"], /нет файла кадра/],
+		[["package.json", "package.json", "--out", "x.png", "--cell", "20"], /--cell/],
+		[["package.json", "package.json", "--out", "x.png", "--nope"], /неизвестный флаг/],
+	]) {
+		const r = runSxs(args);
+		assert(r.status === 2 && re.test(r.stderr), `${args.join(" ")}: exit=${r.status} ${r.stderr.slice(0, 120)}`);
+	}
+});
+
+const sxs = await import(`file://${SXS}`);
+
+check("side-by-side.mjs: buildHtml даёт строку на пару и экранирует имена", () => {
+	const opts = sxs.parseArgs(["package.json", "package.json", "package.json", "package.json", "--out", "x.png", "--title", "<img src=x>"]);
+	assert(opts.pairs.length === 2, `пар=${opts.pairs.length}`);
+	const html = sxs.buildHtml(opts);
+	assert((html.match(/<tr>/g) || []).length === 2, "строк не по числу пар");
+	assert(!html.includes("<img src=x>"), "заголовок не экранирован");
+	assert((html.match(/<img src="file:\/\//g) || []).length === 4, "кадры не вставлены как файлы");
+});
+
+const refsMod = await import(`file://${REFS}`);
+
+check("refs.mjs: parseArgs — ширины, полный кадр, порядок url", () => {
+	const opts = refsMod.parseArgs(["https://a.test", "https://b.test", "--widths", "1440,375,1440", "--no-full"]);
+	assert(opts.urls.join() === "https://a.test,https://b.test", "порядок url сломан");
+	assert(opts.widths.join() === "1440,375", `ширины=${opts.widths}`);
+	assert(opts.mode === "viewport", "--no-full не применён");
+	assert(refsMod.parseArgs(["https://a.test"]).widths.join() === "1440,375", "дефолтные ширины должны быть две: 768 для референсов не нужен");
+});
+
+check("refs.mjs: режим съёмки выбирается по домену, флаг перебивает", () => {
+	assert(refsMod.captureMode("https://dribbble.com/shots/1") === "viewport", "страница шота снимается целиком");
+	assert(refsMod.captureMode("https://www.awwwards.com/sites/x") === "viewport", "awwwards не в списке галерей");
+	assert(refsMod.captureMode("https://linear.app/changelog") === "full", "живой продукт снимается целиком");
+	assert(refsMod.captureMode("https://dribbble.com/shots/1", "full") === "full", "--full не перебил доменное правило");
+	assert(refsMod.captureMode("https://linear.app/changelog", "viewport") === "viewport", "--no-full не перебил доменное правило");
+});
+
+// ── e2e polish-loop: снятие референсов и лист сравнения (нужны playwright + chromium) ──
+
+// Кадp-фикстура: большой рисунок, до которого надо доскроллить (ленивые галереи).
+const SHOT_PNG = png.encodePng({
+	width: 900,
+	height: 700,
+	data: (() => {
+		const data = Buffer.alloc(900 * 700 * 4);
+		for (let i = 0; i < data.length; i += 4) {
+			data[i] = 210;
+			data[i + 1] = 20;
+			data[i + 2] = 60;
+			data[i + 3] = 255;
+		}
+		return data;
+	})(),
+});
+
+const server = createServer((req, res) => {
+	if (req.url.startsWith("/shot")) {
+		res.writeHead(200, { "content-type": "text/html; charset=utf-8" });
+		res.end(
+			`<!doctype html><html lang="ru"><head><meta charset="utf-8"><title>shot</title></head><body style="margin:0"><div style="height:1200px"></div>` +
+				`<img alt="" width="900" height="700" src="data:image/png;base64,${SHOT_PNG.toString("base64")}"><div style="height:600px"></div></body></html>`
+		);
+		return;
+	}
+	if (req.url.startsWith("/tall")) {
+		res.writeHead(200, { "content-type": "text/html; charset=utf-8" });
+		res.end('<!doctype html><html lang="ru"><head><meta charset="utf-8"><title>tall</title></head><body style="margin:0"><div style="height:5000px;background:#abc"></div></body></html>');
+		return;
+	}
+	if (req.url.startsWith("/blocked")) {
+		res.writeHead(403, { "content-type": "text/html; charset=utf-8" });
+		res.end("<p>заглушка вместо референса</p>");
+		return;
+	}
+	res.writeHead(200, { "content-type": "text/html; charset=utf-8" });
+	res.end('<!doctype html><html lang="ru"><head><meta charset="utf-8"><title>ref</title></head><body><main><h1>Референс</h1><p>содержимое</p></main></body></html>');
+});
+await new Promise((done) => server.listen(0, "127.0.0.1", done));
+const base = `http://127.0.0.1:${server.address().port}`;
+
+/**
+ * refs.mjs снимается асинхронно: фикстурный сервер живёт в этом же процессе,
+ * и spawnSync заморозил бы его event loop — запрос от chromium просто не получил бы ответ.
+ */
+function runAsync(script, args) {
+	return new Promise((done) => {
+		const child = spawn(process.execPath, [script, ...args], { encoding: "utf8" });
+		let stdout = "";
+		let stderr = "";
+		child.stdout.on("data", (chunk) => (stdout += chunk));
+		child.stderr.on("data", (chunk) => (stderr += chunk));
+		child.on("close", (status) => done({ status, stdout, stderr }));
+	});
+}
+
+const refsRun = await runAsync(REFS, [`${base}/one`, `${base}/blocked`, "--out", join(tmp, "refs"), "--widths", "375", "--settle", "0", "--timeout", "8000"]);
+
+check("e2e: refs.mjs снимает кадры, пишет манифест и не врёт про недоступный url", () => {
+	if (skipped(refsRun)) return true;
+	assert(refsRun.status === 0, `exit=${refsRun.status}: ${refsRun.stderr.slice(0, 200)}`);
+	const manifest = readFileSync(join(tmp, "refs", "MANIFEST.md"), "utf8");
+	assert(refsRun.stdout.includes(" full "), "режим съёмки не назван в выводе");
+	assert(/Снято \d из \d/.test(manifest), "в манифесте нет счёка снятых кадров");
+	assert(manifest.includes("берём:"), "в манифесте нет строки «берём:»");
+	assert(/HTTP 4\d\d/.test(manifest), "кадр-заглушка с 403 не помечен в манифесте");
+	assert(readdirSync(join(tmp, "refs")).filter((f) => f.endsWith(".png")).length >= 2, "кадров на диске меньше, чем снятых url");
+});
+
+const tallRun = await runAsync(REFS, [`${base}/tall`, "--out", join(tmp, "refs-tall"), "--widths", "1440", "--settle", "0", "--max-views", "2", "--timeout", "8000"]);
+
+const shotRun = await runAsync(REFS, [`${base}/shot`, "--out", join(tmp, "refs-shot"), "--widths", "1440", "--no-full", "--settle", "0", "--timeout", "8000"]);
+
+check("e2e: со страницы шота берётся сам шот, а не экран вокруг него", () => {
+	if (skipped(refsRun)) return true;
+	assert(shotRun.status === 0, `exit=${shotRun.status}: ${shotRun.stderr.slice(0, 200)}`);
+	assert(/шот/.test(shotRun.stdout), `взят не шот: ${shotRun.stdout}`);
+	const pngs = readdirSync(join(tmp, "refs-shot")).filter((f) => f.endsWith(".png"));
+	const frame = png.decodePng(readFileSync(join(tmp, "refs-shot", pngs[0])));
+	assert(frame.width === 900 && frame.height === 700, `взят не рисунок, а ${frame.width}x${frame.height}`);
+	const center = ((350 * 900) + 450) * 4;
+	assert(frame.data[center] > 180 && frame.data[center + 1] < 80, "в центре кадра не фикстура");
+});
+
+check("e2e: длинная страница режется по потолку экранов, а не сдаётся полотном в 20 тысяч пикселей", () => {
+	if (skipped(refsRun)) return true;
+	const run = tallRun;
+	if (skipped(run)) return true;
+	assert(run.status === 0, `exit=${run.status}: ${run.stderr.slice(0, 200)}`);
+	assert(/обрезан/.test(run.stdout), `высокая страница не обрезана: ${run.stdout}`);
+	const png = readdirSync(join(tmp, "refs-tall")).filter((f) => f.endsWith(".png"))[0];
+	const head = readFileSync(join(tmp, "refs-tall", png)).subarray(16, 24);
+	assert(head.readUInt32BE(4) <= 900 * 2, `кадр выше потолка: ${head.readUInt32BE(4)}px`);
+	assert(readFileSync(join(tmp, "refs-tall", "MANIFEST.md"), "utf8").includes("обрезан"), "обрезка не названа в манифесте");
+});
+
+check("e2e: side-by-side.mjs рисует лист по снятым кадрам", () => {
+	if (skipped(refsRun)) return true;
+	const pngs = readdirSync(join(tmp, "refs")).filter((f) => f.endsWith(".png")).sort();
+	const args = [join(tmp, "refs", pngs[0]), join(tmp, "refs", pngs[1]), "--out", join(tmp, "refs", "compare.png"), "--cell", "200", "--title", "раунд 01"];
+	const run = runSxs(args);
+	if (skipped(run)) return true;
+	assert(run.status === 0, `exit=${run.status}: ${run.stderr.slice(0, 200)}`);
+	assert(existsSync(join(tmp, "refs", "compare.png")), "лист не записан");
+});
+
+check("e2e: side-by-side.mjs на битом png валится, а не рисует пустую ячейку", () => {
+	if (skipped(refsRun)) return true;
+	const fake = join(tmp, "refs", "fake.png");
+	writeFileSync(fake, "это не png");
+	const run = runSxs([fake, join(tmp, "refs", "fake.png"), "--out", join(tmp, "refs", "bad.png"), "--cell", "200"]);
+	if (skipped(run)) return true;
+	assert(run.status === 1 && /незагруженных/.test(run.stderr), `exit=${run.status} ${run.stderr.slice(0, 160)}`);
+});
+
+server.close();
 
 console.log(results.join("\n"));
 process.exit(results.some((r) => r.startsWith("FAIL")) ? 1 : 0);
