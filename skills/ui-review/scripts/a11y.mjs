@@ -126,13 +126,20 @@ function probe() {
 		f.hidden_text.push(`${sel(el)} «${txt}» opacity:${cs.opacity} visibility:${cs.visibility}`);
 	}
 
+	// Правило про вьюпорт имеет смысл только когда страница правда шире экрана.
+	// Схлопнутые ящики, уезжающие панели и листы на transform'ах стоят за краем
+	// намеренно: без этой проверки один экран давал ~90 «вылезает за вьюпорт» при
+	// отсутствующей горизонтальной прокрутке.
+	const hScroll = document.documentElement.scrollWidth > vw + 1;
+	if (hScroll) f.overflow.push(`страница шире вьюпорта: scrollWidth ${document.documentElement.scrollWidth} при ${vw} (проверить min-width: 0 у детей flex/grid)`);
+
 	for (const el of document.querySelectorAll("body *")) {
 		if (!visible(el)) continue;
 		const r = box(el);
 		if (r.width === 0 && r.height === 0) continue;
 
 		// элемент вылез за вьюпорт, а внутри него уже никто не вылезает: это он сам (typical min-width: 0)
-		if (r.right > vw + 1 || r.left < -1) {
+		if (hScroll && (r.right > vw + 1 || r.left < -1)) {
 			const childOverflows = [...el.children].some((k) => {
 				const kr = box(k);
 				return kr.right > vw + 1 || kr.left < -1;

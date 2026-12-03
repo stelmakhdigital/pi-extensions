@@ -849,6 +849,26 @@ check("e2e: чистая страница не даёт ложных наход�
 	assert(!r.stdout.includes("медиа без размеров") && !r.stdout.includes("ссылка без назначения"), `ложные находки:\n${r.stdout}`);
 });
 
+check("e2e: уезжающая за край панель без прокрутки не даёт лавины overflow", () => {
+	// Регрессия: на реальном экране со схлопнутым ящиком правило «вылезает за
+	// вьюпорт» давало ~90 находок при отсутствии горизонтальной прокрутки.
+	writeFileSync(
+		join(tmp, "rail.html"),
+		[
+			'<!doctype html><html lang="ru"><head><meta charset="utf-8"><title>рельс</title>',
+			'<meta name="viewport" content="width=device-width, initial-scale=1">',
+			'<style>body{margin:0;background:#fff;color:#111;font-size:16px;overflow:hidden}',
+			".rail{position:fixed;inset-block-start:0;inset-inline-end:0;inline-size:240px;transform:translateX(100%)}",
+			".rail span{display:block}</style></head>",
+			'<body><main><h1>Экран</h1><p>Контент помещается.</p></main>',
+			'<aside class="rail"><span>Пункт ящика</span><span>Ещё пункт</span></aside></body></html>',
+		].join("\n")
+	);
+	const r = runScript([`file://${join(tmp, "rail.html")}`, "--widths", "375", "--out", join(tmp, "rail"), "--wait", "0"]);
+	if (skipped(r)) return true;
+	assert(!r.stdout.includes("вылезает за вьюпорт"), `находки там, где прокрутки нет:\n${r.stdout}`);
+});
+
 check("e2e: --dark и --reduced-motion проверяют состояния, а не только светлую тему", () => {
 	writeFileSync(
 		join(tmp, "reveal.html"),
