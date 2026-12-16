@@ -20,6 +20,7 @@ const repo = join(here, "..");
 const SCRIPT = join(repo, "skills", "ui-review", "scripts", "a11y.mjs");
 const LINT = join(repo, "skills", "ui-review", "scripts", "lint-ui.mjs");
 const PERF = join(repo, "skills", "ui-review", "scripts", "perf.mjs");
+const FIXTURES = join(repo, "skills", "ui-review", "scripts", "fixtures.mjs");
 const UI_SKILLS = ["ui-review", "ui-design", "polish-loop"];
 
 const results = [];
@@ -205,6 +206,60 @@ check("ui-design: инвентарь существующего проекта �
 	}
 });
 
+check("ui-design: GATE INTENT, фикстуры, токен-дисциплина и счётные ограничители движения", () => {
+	const text = skillText("ui-design");
+	for (const needle of [
+		"GATE INTENT",
+		"Намерение",
+		"fixtures.mjs",
+		"no-magic-number",
+		"no-hardcoded-color",
+		"магические числа",
+		"≤ 3",
+		"ненулевое движение",
+		"RTL-текст",
+		"CJK",
+		"100+ символов",
+	]) {
+		assert(text.includes(needle), `в ui-design нет про ${needle}`);
+	}
+});
+
+check("ui-review: SARIF читается по полям, фикстуры и токен-дисциплина", () => {
+	const text = skillText("ui-review");
+	for (const needle of [
+		"Чтение SARIF",
+		"ruleId",
+		"startLine",
+		"message.text",
+		"как исправить",
+		"fixtures.mjs",
+		"no-magic-number",
+		"no-hardcoded-color",
+		"магические числа",
+		"RTL-текст",
+		"100+ символов",
+	]) {
+		assert(text.includes(needle), `в ui-review нет про ${needle}`);
+	}
+});
+
+check("polish-loop: слепой судья и критерии оценщика", () => {
+	const text = skillText("polish-loop");
+	for (const needle of [
+		"слепой",
+		"Слепота",
+		"Design quality",
+		"Originality",
+		"Craft",
+		"Functionality",
+		"не видит, кто генератор",
+		"прошлые баллы",
+	]) {
+		assert(text.includes(needle), `в polish-loop нет про ${needle}`);
+	}
+});
+
 check("ui-review/скорость: measure-first, CWV-пороги, keep-or-revert, CI-гард", () => {
 	const text = read("skills", "ui-review", "references", "perf.md");
 	for (const needle of ["perf.mjs", "lcp=2500", "cls=0.1", "inp=200", "--strict", "--click", "откатываем", "RUM"]) {
@@ -371,6 +426,31 @@ check("perf.mjs: незамеренная страница — НЕ ЗАМЕРЕ
 	const { parseArgs, report } = perf;
 	const text = report(parseArgs(["https://x.test"]), { error: "page.goto: timeout" }).join("\n");
 	assert(/НЕ ЗАМЕРЕНО/.test(text) && /не считается прошедшим/.test(text), text);
+});
+
+check("fixtures.mjs: стандартный набор граничных фикстур и --out", () => {
+	const r = spawnSync(process.execPath, [FIXTURES], { encoding: "utf8" });
+	assert(r.status === 0, `exit=${r.status}: ${r.stderr.slice(0, 120)}`);
+	const data = JSON.parse(r.stdout);
+	assert(data.names.long.length >= 100, `длинное имя=${data.names.long.length}`);
+	assert(data.names.medium.length >= 40, `среднее имя=${data.names.medium.length}`);
+	assert(data.names.emoji.includes("🚀"), "нет emoji в имени");
+	assert(data.names.rtl && data.names.cjk, "нет RTL/CJK");
+	assert(data.emails.long.length >= 30, "email короче 30");
+	assert(data.domains.long.length >= 30, "домен короче 30");
+	assert(data.longUrl.length >= 80, "url короче 80");
+	assert(data.amounts.positive.includes("+") && data.amounts.negative.includes("-"), "суммы без знака");
+	assert(data.amounts.zero.includes("0"), "нет нуля");
+	assert(data.dates.withTimezone.includes("MSK"), "дата без таймзоны");
+	assert(data.emptyField === "" && data.missingPermission === "—", "пустое поле/нет прав");
+	assert(data.lists.empty.length === 0 && data.lists.one.length === 1 && data.lists.twelve.length === 12 && data.lists.thousand.length === 1000, "списки не 0/1/12/1000");
+	assert(data.series.spike.length > 0 && data.series.gap.includes(null) && data.series.allZero.every((v) => v === 0) && data.series.negative.some((v) => v < 0), "нет вырожденных рядов");
+	const out = join(mkdtempSync(join(tmpdir(), "ui-fixtures-")), "fixtures.json");
+	const w = spawnSync(process.execPath, [FIXTURES, "--out", out], { encoding: "utf8" });
+	assert(w.status === 0 && existsSync(out), `--out: exit=${w.status}`);
+	assert(JSON.parse(readFileSync(out, "utf8")).lists.thousand.length === 1000, "--out не записал набор");
+	const bad = spawnSync(process.execPath, [FIXTURES, "--nope"], { encoding: "utf8" });
+	assert(bad.status === 2 && /usage/.test(bad.stderr), `неизвестный флаг: exit=${bad.status}`);
 });
 
 
@@ -745,6 +825,24 @@ check("lint-ui: находит заведомые поломки и слушае
 	const json = JSON.parse(spawnSync(process.execPath, [LINT, join(dir, "src"), "--json"], { encoding: "utf8" }).stdout);
 	assert(json.files === 2 && json.findings.length > 0, `json: ${JSON.stringify(json).slice(0, 120)}`);
 	assert(json.findings.every((f) => f.rule && f.file && f.line > 0), "в json не хватает полей");
+});
+
+check("lint-ui: токен-дисциплина — магические px/hex fail, токен-определение разрешено", () => {
+	const dir = mkdtempSync(join(tmpdir(), "ui-lint-token-"));
+	mkdirSync(join(dir, "src"), { recursive: true });
+	writeFileSync(
+		join(dir, "src", "card.css"),
+		[":root { --space-card: 12px; --color-text: #123456; }", ".card { padding: 12px; color: #123456; }", ".good { padding: var(--space-card); color: var(--color-text); }"].join("\n")
+	);
+	const r = spawnSync(process.execPath, [LINT, join(dir, "src")], { encoding: "utf8" });
+	assert(r.status === 0, `exit=${r.status}: ${r.stderr.slice(0, 120)}`);
+	assert(r.stdout.includes("[no-magic-number]"), "нет правила no-magic-number");
+	assert(r.stdout.includes("[no-hardcoded-color]"), "нет правила no-hardcoded-color");
+	assert(!r.stdout.includes("--space-card") && !r.stdout.includes("--color-text"), "токен-определение ошибочно названо находкой");
+	const strict = spawnSync(process.execPath, [LINT, join(dir, "src"), "--strict"], { encoding: "utf8" });
+	assert(strict.status === 1, `--strict exit=${strict.status}`);
+	const allowed = spawnSync(process.execPath, [LINT, join(dir, "src"), "--rule-allow", "no-magic-number,no-hardcoded-color"], { encoding: "utf8" });
+	assert(!allowed.stdout.includes("[no-magic-number]") && !allowed.stdout.includes("[no-hardcoded-color]"), "--rule-allow не снял токен-правила");
 });
 
 check("lint-ui: --sarif отдаёт те же находки в SARIF 2.1.0 и не меняет exit-код", () => {

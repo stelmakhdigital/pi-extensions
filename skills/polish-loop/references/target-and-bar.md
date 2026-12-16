@@ -32,7 +32,7 @@
 |---|---|---|
 | рабочая и читающая (плотный интерфейс) | `refero.design`, `uimovement.com`, `pageflows.com`, `apps.apple.com` и `play.google.com` (страницы приложений), `dribbble.com` и `behance.net` с уточнением экрана, `figma.com/community` | экраны приложений, а не витрины |
 | убеждающая (лендинги и секции) | `land-book.com`, `lapa.ninja`, `landing.love`, `saaslandingpage.com`, `onepagelove.com`, `csswinner.com`, `httpster.net` (архив — новых работ нет) | лендинги целыми страницами и по отдельным секциям |
-| награждённые витрины и motion | `awwwards.com` и его `awwwards.com/elements` (клипы лоадеров, скролл-эффектов, навигации; под работой — hex, шрифты и теги стека), `recent.design` (сюда ведёт бывший `godly.website`; сайты играются превью-видео), `cssdesignawards.com`, `siteinspire.com`, `minimal.gallery` | целые сайты с оценкой жюри и движение, снятое в клип |
+| награждённые витрины и motion | `awwwards.com` и его `awwwards.com/elements` (клипы лоадеров, скролл-эффектов, навигации; под работой — hex, шрифты и теги стека), `thefwa.com`, `recent.design` (сюда ведёт бывший `godly.website`; сайты играются превью-видео), `cssdesignawards.com`, `siteinspire.com`, `minimal.gallery` | целые сайты с оценкой жюри и движение, снятое в клип |
 | опыт, сцена, игра | `recent.design`, `awwwards.com` с тегом WebGL, `dribbble.com` с `three.js` | движение и свет |
 | похожий продукт | его публичные `/changelog`, `/docs`, `/features`, `/pricing` | живые экраны без кабинета |
 

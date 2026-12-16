@@ -7,6 +7,9 @@
  * градиенты, suppressed focus) в браузере не видны вообще, а часть видна только
  * на текущем состоянии. Заодно работает без браузера.
  *
+ * Токен-дисциплина: no-magic-number/no-hardcoded-color — литералы px/hex в компонентах fail;
+ * токен-определение `--name: value` разрешено как источник токена.
+ *
  * Запуск:
  *   node lint-ui.mjs [путь или url] [--json] [--strict] [--rule-allow id,id] [--sarif out.sarif]
  *
@@ -47,7 +50,8 @@ const RULES = [
 	{ id: "no-disabled-opacity", level: "warn", exts: SOURCE_EXT, re: /:disabled[^{]*\{[^}]*opacity\s*:/, msg: "disabled через opacity роняет контраст — меняй цвета токенов" },
 	{ id: "no-overflow-x-hidden-root", level: "fail", exts: STYLE_EXT, re: /(?:html|body)[^{}]*\{[^}]*overflow-x\s*:\s*(?:hidden|clip)/, msg: "overflow-x на html/body маскирует переполнение, а не чинит его" },
 	{ id: "no-native-select-unstyled", level: "warn", exts: TEMPLATE_EXT, re: /<select(?![^>]*class)[^>]*>/i, msg: "нативный select без стилей: свой chevron и состояние придётся делать руками и проверить клавиатуру" },
-	{ id: "no-hardcoded-blank", level: "warn", exts: SOURCE_EXT, re: /(?:color|background(?:-color)?)\s*:\s*#(?:fff|ffffff|000|000000)\b/, msg: "чистый белый/чёрный вместо токенов поверхности" },
+	{ id: "no-hardcoded-color", level: "fail", exts: SOURCE_EXT, re: /(?:color|background(?:-color)?|border(?:-color)?|fill|stroke|box-shadow)\s*:[^;\n]*(?:#[0-9a-f]{3,8}\b|rgba?\(|hsla?\()/i, msg: "литерал цвета вместо токена: цвет берётся из DESIGN.md (--color-*), а не магическим hex/rgb" },
+	{ id: "no-magic-number", level: "fail", exts: SOURCE_EXT, re: /(?:padding|margin|gap|width|height|min-width|min-height|max-width|max-height|font-size|border-radius|top|left|right|bottom|inset|inset-inline-start|inset-inline-end)\s*(?:-[a-z-]+)?\s*:[^;\n]*(?:-?\d+(?:\.\d+)?(?:px|rem|em|vh|vw))\b/i, msg: "магическое число вместо токена: отступ/размер/радиус берётся из шкалы DESIGN.md (--space-*, --radius-*)" },
 	{ id: "no-remote-assets", level: "warn", exts: SOURCE_EXT, re: /@import[^;\n]*url\(\s*['"]?https?:|url\(\s*['"]?https?:\/\/[^)]*\.(?:woff2?|ttf|otf|css)\b|fonts\.googleapis|fonts\.gstatic|use\.typekit|cdn\.jsdelivr|unpkg\.com|cdnjs\.cloudflare/i, msg: "шрифты/стили с чужого CDN: self-host — экран не собирается офлайн и зависит от чужого хоста" },
 	{ id: "no-js-xss", level: "fail", exts: SOURCE_EXT, re: /(?:\.innerHTML\s*=|dangerouslySetInnerHTML)/, msg: "вставка HTML строкой: экранируй или используй текстовые узлы" },
 	// ── движение ──
@@ -143,6 +147,11 @@ function isAllowed(lines, index, id) {
 	return new RegExp(`ui-lint-disable\\s+all\\b`).test(above);
 }
 
+/** Строка объявляет токен (`--name: value`): литерал там — источник токена, а не магическое число. */
+function isTokenDefinition(line) {
+	return /--[a-z0-9-]+\s*:/.test(line);
+}
+
 function lintFile(file) {
 	const ext = extname(file).toLowerCase();
 	const text = readFileSync(file, "utf8");
@@ -152,6 +161,7 @@ function lintFile(file) {
 		if (!rule.exts.has(ext)) continue;
 		lines.forEach((line, index) => {
 			if (!rule.re.test(line)) return;
+			if ((rule.id === "no-hardcoded-color" || rule.id === "no-magic-number") && isTokenDefinition(line)) return;
 			// !important разрешён только на размерах/отступах — на всём остальном это борьба со специфичностью
 			if (rule.id === "no-important-size" && !/\b(width|height|padding|margin|gap|font-size|top|left|right|bottom)\s*:/.test(line)) return;
 			if (isAllowed(lines, index, rule.id)) return;
