@@ -1072,6 +1072,8 @@ check("refs.mjs: parseArgs — ширины, полный кадр, порядо
 check("refs.mjs: режим съёмки выбирается по домену, флаг перебивает", () => {
 	assert(refsMod.captureMode("https://dribbble.com/shots/1") === "viewport", "страница шота снимается целиком");
 	assert(refsMod.captureMode("https://www.awwwards.com/sites/x") === "viewport", "awwwards не в списке галерей");
+	assert(refsMod.captureMode("https://recent.design/w/x") === "viewport", "recent (бывший godly) не в списке галерей");
+	assert(refsMod.captureMode("https://www.siteinspire.com/websites:entry/x") === "viewport", "siteinspire не в списке галерей");
 	assert(refsMod.captureMode("https://linear.app/changelog") === "full", "живой продукт снимается целиком");
 	assert(refsMod.captureMode("https://dribbble.com/shots/1", "full") === "full", "--full не перебил доменное правило");
 	assert(refsMod.captureMode("https://linear.app/changelog", "viewport") === "viewport", "--no-full не перебил доменное правило");

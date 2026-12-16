@@ -25,7 +25,7 @@ const USAGE =
  * подвала: fullPage там даёт бесполезное полотно вместо референса. Живые сайты и
  * продукты, наоборот, интересны прокруткой — там раскладка не в первом экране.
  */
-const SHOT_HOSTS = ["dribbble.com", "behance.net", "figma.com", "pinterest.com", "awwwards.com", "mobbin.com", "uimovement.com", "pageflows.com", "screens.design"];
+const SHOT_HOSTS = ["dribbble.com", "behance.net", "figma.com", "pinterest.com", "awwwards.com", "recent.design", "siteinspire.com", "refero.design", "uimovement.com", "pageflows.com"];
 
 /** full | viewport; явный флаг главнее доменного правила. */
 export function captureMode(url, forced) {
