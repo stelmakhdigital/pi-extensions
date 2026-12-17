@@ -393,6 +393,38 @@ await check("surface: правила загрузки скиллов pi (опи�
 	assert(s.agents_md.length === 1 && s.totals.agents_md_chars > 0, JSON.stringify(s.agents_md));
 });
 
+await check("surface: фильтры -skills/! и [] из settings.json (реально загружаемое, не диск)", () => {
+	// фейковый git-пакет в фикстуре: pi кладёт клоны в <agentDir>/git/<host>/<owner>/<repo>
+	const pkg = join(agentDir, "git", "github.com", "acme", "pkg");
+	const pkgOff = join(agentDir, "git", "github.com", "acme", "off");
+	for (const [dir, name] of [[pkg, "alpha"], [pkg, "beta"], [pkg, "gamma"], [pkgOff, "dead"]]) {
+		mkdirSync(join(dir, "skills", name), { recursive: true });
+		writeFileSync(join(dir, "skills", name, "SKILL.md"),
+			`---\nname: ${name}-skill\ndescription: описание ${name}\n---\n\nbody\n`);
+	}
+	writeFileSync(join(agentDir, "settings.json"), JSON.stringify({ packages: [
+		{ source: "git:github.com/acme/pkg@master", skills: ["-skills/beta", "!skills/g*"] },
+		{ source: "git:github.com/acme/off", skills: [] },
+	] }));
+	const envFix = { ...env, PI_CODING_AGENT_DIR: agentDir, SESSION_INSIGHTS_SKILL_ROOTS: "" };
+	const s = JSON.parse(execFileSync("python3", [join(SCRIPTS, "surface.py"), "--json"], { encoding: "utf8", env: envFix }));
+	const names = s.skills.map((x) => x.name).sort();
+	assert(JSON.stringify(names) === JSON.stringify(["alpha-skill", "demo-skill"]), names.join(","));
+	// на диске 5 (demo + pkg×3 + off×1), исключены beta (путь), gamma (glob), dead ([]-пакет)
+	assert(s.totals.skills_on_disk_count === 5 && s.totals.skills_excluded_count === 3,
+		JSON.stringify(s.totals));
+	// исключённые не платят: вес только по загруженным
+	assert(s.totals.skills_always_on_chars >= 281 &&
+		s.totals.skills_always_on_chars < 281 + 4 * 300, JSON.stringify(s.totals));
+	// без settings.json фильтров нет
+	rmSync(join(agentDir, "settings.json"));
+	const s2 = JSON.parse(execFileSync("python3", [join(SCRIPTS, "surface.py"), "--json"], { encoding: "utf8", env: envFix }));
+	assert(s2.totals.skills_excluded_count === 0 && s2.totals.skills_count === 5,
+		JSON.stringify(s2.totals));
+	// фикстуру убираем целиком: следующие проверки считают свои 1 скилл на диске
+	rmSync(join(agentDir, "git"), { recursive: true, force: true });
+});
+
 await check("surface: открытия скиллов за окно и кандидаты на вычёркивание", () => {
 	const envFix = { ...env, PI_CODING_AGENT_DIR: agentDir, SESSION_INSIGHTS_SKILL_ROOTS: "" };
 	const s = JSON.parse(execFileSync("python3", [join(SCRIPTS, "surface.py"), "--json"], { encoding: "utf8", env: envFix }));

@@ -81,7 +81,90 @@ SKILL_MARKUP = 97
 SKILLS_HEADER = 281
 
 
+def _pkg_dir(source: str) -> Path | None:
+    """Каталог пакета на диске по source из settings.json.
+    git-пакеты pi кладёт в <agentDir>/git/<host>/<owner>/<repo> (без ref),
+    локальные — по абсолютному пути. npm-раскладку не угадываем: нет каталога —
+    нет фильтров (неизвестный пакет не исключает ничего)."""
+    s = source.strip()
+    for pref in ("git:", "https://", "http://"):
+        if s.startswith(pref):
+            s = s[len(pref):]
+            break
+    else:
+        if s.startswith("/"):
+            return Path(s)
+        return None  # npm и прочие — вне видимости скрипта
+    s = s.split("@", 1)[0].rstrip("/")
+    d = S.AGENT_DIR / "git" / s
+    return d if d.is_dir() else None
+
+
+def package_skill_excludes() -> tuple[set, set]:
+    """(paths, globs) — пути (поддеревья относительно корня пакета) и glob-шаблоны,
+    исключённые фильтрами `skills` в settings.json (docs packages.md: `[]` — ничего,
+    `-path`/`!glob` — исключить, `+path` — вернуть). Фильтры относятся к корню пакета;
+    unknown-пакеты не исключают ничего. Возвращает {(pkg_dir, rel_path), ...} и
+    {(pkg_dir, glob), ...}."""
+    f = S.AGENT_DIR / "settings.json"
+    try:
+        cfg = json.loads(f.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return set(), set()
+    paths: set = set()
+    globs: set = set()
+    for pkg in cfg.get("packages", []):
+        src = pkg if isinstance(pkg, str) else pkg.get("source", "")
+        if not isinstance(src, str) or not src:
+            continue
+        root = _pkg_dir(src)
+        if root is None:
+            continue
+        filters = pkg.get("skills") if isinstance(pkg, dict) else None
+        if isinstance(filters, list):
+            if not filters:
+                paths.add((root, "skills"))
+                continue
+            for pat in filters:
+                if not isinstance(pat, str):
+                    continue
+                pat = pat.strip().lstrip("./")
+                if pat.startswith("+"):
+                    p = pat[1:].lstrip("./")
+                    paths.discard((root, p))
+                    globs.discard((root, p))
+                elif pat.startswith("-"):
+                    paths.add((root, pat[1:].lstrip("./")))
+                elif pat.startswith("!"):
+                    globs.add((root, pat[1:].lstrip("./")))
+                # голый паттерн — сужение (включает только его); не наш случай:
+                # считаем conservatively, что без него всё живое
+    return paths, globs
+
+
+def _excluded(p: Path, excl_paths: set, excl_globs: set) -> bool:
+    for (root, rel) in excl_paths:
+        try:
+            r = p.relative_to(root)
+        except ValueError:
+            continue
+        rp = Path(rel)
+        if r == rp or rp in r.parents:
+            return True
+    import fnmatch
+    for (root, pat) in excl_globs:
+        try:
+            r = p.relative_to(root).as_posix()
+        except ValueError:
+            continue
+        # glob фильтрует путь скилла (директорию), не файл SKILL.md
+        if fnmatch.fnmatch(str(p.parent.relative_to(root)), pat) or fnmatch.fnmatch(r, pat):
+            return True
+    return False
+
+
 def skill_entries() -> list[dict]:
+    excl_paths, excl_globs = package_skill_excludes()
     seen: dict[str, dict] = {}
     roots = [S.AGENT_DIR] + [r for r in EXTRA_SKILL_ROOTS if r.exists()]
     for root in roots:
@@ -108,13 +191,19 @@ def skill_entries() -> list[dict]:
                     "description_chars": len(desc),
                     "always_on_chars": always,
                     "body_chars": len(body),
+                    "excluded": _excluded(p, excl_paths, excl_globs),
                 }
-    # pi держит один скилл на имя (первый выигрывает), дубли — коллизия
+    # pi держит один скилл на имя (первый выигрывает), дубли — коллизия;
+    # при коллизии неисключённая копия важнее исключённой (иначе фильтр в одном
+    # пакете «съест» живую копию из другого)
     by_name: dict[str, dict] = {}
     collisions = 0
     for e in seen.values():
-        if e["name"] in by_name:
+        old = by_name.get(e["name"])
+        if old is not None:
             collisions += 1
+            if old.get("excluded") and not e.get("excluded"):
+                by_name[e["name"]] = e
             continue
         by_name[e["name"]] = e
     if by_name:
@@ -167,7 +256,9 @@ def skill_usage(since: str, started_since: str | None = None) -> tuple[dict, lis
 
 def measure(project_cwds: list[str] | None = None, usage: dict | None = None,
             usage_sessions: int | None = None) -> dict:
-    skills = skill_entries()
+    all_skills = skill_entries()
+    excluded = [s for s in all_skills if s.get("excluded")]
+    skills = [s for s in all_skills if not s.get("excluded")]
     amds = agents_md_files(project_cwds)
     skills_always = sum(s["always_on_chars"] for s in skills) + (SKILLS_HEADER if skills else 0)
     amds_chars = sum(a["chars"] for a in amds)
@@ -195,6 +286,9 @@ def measure(project_cwds: list[str] | None = None, usage: dict | None = None,
         "totals": {
             "agents_md_chars": amds_chars,
             "skills_count": len(skills),
+            "skills_on_disk_count": len(all_skills),
+            "skills_excluded_count": len(excluded),
+            "skills_excluded_chars": sum(s["always_on_chars"] for s in excluded),
             "skills_always_on_chars": skills_always,
             "skills_body_chars": sum(s["body_chars"] for s in skills),
             "always_on_chars": total,
@@ -208,9 +302,13 @@ def render(m: dict, add_chars: int | None, window_sessions: int | None) -> str:
     usage = m.get("usage")
     out = ["## Вес always-on", ""]
     out.append(f"- AGENTS.md: {t['agents_md_chars']:,} символов ({len(m['agents_md'])} файл(ов))")
-    out.append(f"- скиллов: {t['skills_count']}, их name+description+xml-обёртка в контексте всегда: "
-               f"{t['skills_always_on_chars']:,} символов")
-    out.append(f"- ИТОГО always-on по файлам на диске: ~{t['always_on_chars']:,} символов "
+    excl = t["skills_count"] != t["skills_on_disk_count"]
+    out.append(f"- скиллов: {t['skills_count']} загружено"
+               + (f" ({t['skills_on_disk_count']} на диске, {t['skills_excluded_count']} исключено фильтрами -skills/! в settings.json"
+                  f" — минус {t['skills_excluded_chars']:,} символов)" if excl else "")
+               + f", их name+description+xml-обёртка в контексте всегда: "
+                 f"{t['skills_always_on_chars']:,} символов")
+    out.append(f"- ИТОГО always-on (реально загружаемое, не файлы на диске): ~{t['always_on_chars']:,} символов "
                f"(≈{t['always_on_tokens_est']:,} токенов на каждый ход; схемы тулз и системный промпт pi сюда не входят)")
     if usage:
         out.append(f"- открытий скиллов за окно ({usage['sessions_in_window']} сессий): "
