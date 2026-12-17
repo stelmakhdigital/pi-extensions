@@ -653,6 +653,37 @@ print(r["verdict_suggested"], r.get("relative_change"), r.get("control_ratio"),
 	assert(out.trim() === "no observed effect 1.0 0.25 4.0 1.0", out.trim());
 });
 
+await check("ledger: scope списком через запятую — обе группы правки, контроль вне их", () => {
+	mkdirSync(join(tmp, "csc"), { recursive: true });
+	const out = execFileSync("python3", ["-c", `
+import sys, pathlib, os, json
+from types import SimpleNamespace
+from datetime import datetime, timedelta, timezone
+sys.path.insert(0, ${JSON.stringify(SCRIPTS)})
+import ledger as L
+day = datetime.now(timezone.utc)
+d = pathlib.Path(os.environ["SI_TMP"])
+def sess(i, off, cwd, booms):
+    st = day + timedelta(days=off)
+    p = d / f"cs{i}.jsonl"
+    p.write_text(json.dumps({"type": "message", "message": {"timestamp": int(st.timestamp() * 1000),
+        "role": "user", "content": [{"type": "text", "text": "boom " * booms}]}}) + "\\n")
+    return SimpleNamespace(path=p, cwd=cwd, started_at=st, models={"m"})
+# правка живёт в двух проектах; контроль — только proj-b
+ss = ([sess(i, -10, "/x/proj-a", 2) for i in range(6)]
+      + [sess(10 + i, 2, "/x/proj-c", 1) for i in range(6)]
+      + [sess(20 + i, -10, "/x/proj-b", 2) for i in range(6)]
+      + [sess(30 + i, 2, "/x/proj-b", 1) for i in range(6)])
+e = {"id": "cs", "check": 'pattern="boom" scope=proj-a,proj-c window=30d',
+     "verdict": "adopted " + day.strftime("%Y-%m-%d")}
+r = L.measure_change(e, ss)
+print(r["before_sessions"], r["after_sessions"], r.get("control_sessions"))
+`], { encoding: "utf8", env: { ...env, SI_TMP: join(tmp, "csc"),
+		SESSION_INSIGHTS_LEDGER: join(tmp, "did-empty.md") } });
+	// before: 6 сессий proj-a; after: 6 сессий proj-c (обе части scope); контроль: 6/6 proj-b
+	assert(out.trim() === "6 6 [6, 6]", out.trim());
+});
+
 await check("ledger: verdict сохраняет ручной текст и неизвестные поля", () => {
 	const text = readFileSync(ledgerPath, "utf8");
 	writeFileSync(ledgerPath, text.replace("### edit-fresh", "## Ручные заметки\nне удалять\n\n### edit-fresh") + "\n### extra\nid-extra\ncue: c\nstatus: draft\n");

@@ -13,7 +13,7 @@ SESSION_INSIGHTS_LEDGER). Запись заводится ДО правки, ver
     lesson:     что именно сделано с harness
     evidence:   сессии/числа из digest, на которые это опирается
     confidence: high | medium | low (+ почему)
-    check:      pattern="<regex>" scope=<подстрока cwd> window=14d
+    check:      pattern="<regex>" scope=<подстрока cwd, можно список через запятую> window=14d
     verdict:    adopted <дата> | helped | hurt | no observed effect | confounded
 
 Правила (из практики контрастных прогонов, см. SKILL.md):
@@ -317,7 +317,7 @@ def recall(cwd: str = "", cue: str = "", limit: int = 10) -> dict:
     for e in entries:
         scope = (_pattern_of(e)[1] or "").lower()
         text = " ".join(e.get(k) or "" for k in ("cue", "lesson", "evidence")).lower()
-        e["project_match"] = bool(scope and scope in cwd_l) or bool(
+        e["project_match"] = bool(scope and any(p in cwd_l for p in scope.split(",") if p)) or bool(
             cwd_l and any(w in text for w in _WORDS_RE.findall(cwd_l)))
         e["cue_sim"] = round(cue_sim(cue, e.get("cue", "")), 2) if cue else 0.0
     entries.sort(key=lambda e: (not e["project_match"], -e["cue_sim"], not _open(e)))
@@ -362,7 +362,7 @@ def measure_change(e: dict, summaries, window_override: int | None = None,
         if not s.started_at:
             continue
         cwd = (s.cwd or "").lower()
-        in_scope = not scope or scope.lower() in cwd
+        in_scope = not scope or any(p in cwd for p in scope.lower().split(",") if p)
         h = split_hits(s.path, start, day, rx)
         if not h["labeled"]:
             side_b = start <= s.started_at < day
