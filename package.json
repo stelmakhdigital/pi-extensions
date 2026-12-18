@@ -48,7 +48,10 @@
       "skills/session-insights",
       "skills/ui-design",
       "skills/ui-review",
-      "skills/polish-loop"
+      "skills/polish-loop",
+      "skills/debugging",
+      "skills/skill-authoring",
+      "skills/feature-plan"
     ]
   }
 }
