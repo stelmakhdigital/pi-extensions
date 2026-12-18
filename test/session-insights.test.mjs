@@ -416,11 +416,11 @@ await check("surface: фильтры -skills/! и [] из settings.json (реа�
 	// исключённые не платят: вес только по загруженным
 	assert(s.totals.skills_always_on_chars >= 281 &&
 		s.totals.skills_always_on_chars < 281 + 4 * 300, JSON.stringify(s.totals));
-	// без settings.json фильтров нет
+	// без settings.json пакетные клоны — сироты: pi их не грузит вообще
 	rmSync(join(agentDir, "settings.json"));
 	const s2 = JSON.parse(execFileSync("python3", [join(SCRIPTS, "surface.py"), "--json"], { encoding: "utf8", env: envFix }));
-	assert(s2.totals.skills_excluded_count === 0 && s2.totals.skills_count === 5,
-		JSON.stringify(s2.totals));
+	assert(s2.totals.skills_count === 1 && s2.totals.skills_on_disk_count === 5
+		&& s2.totals.skills_excluded_count === 4, JSON.stringify(s2.totals));
 	// фикстуру убираем целиком: следующие проверки считают свои 1 скилл на диске
 	rmSync(join(agentDir, "git"), { recursive: true, force: true });
 });

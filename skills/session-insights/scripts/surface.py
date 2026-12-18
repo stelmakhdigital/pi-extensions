@@ -100,19 +100,21 @@ def _pkg_dir(source: str) -> Path | None:
     return d if d.is_dir() else None
 
 
-def package_skill_excludes() -> tuple[set, set]:
-    """(paths, globs) — пути (поддеревья относительно корня пакета) и glob-шаблоны,
-    исключённые фильтрами `skills` в settings.json (docs packages.md: `[]` — ничего,
-    `-path`/`!glob` — исключить, `+path` — вернуть). Фильтры относятся к корню пакета;
-    unknown-пакеты не исключают ничего. Возвращает {(pkg_dir, rel_path), ...} и
-    {(pkg_dir, glob), ...}."""
+def package_skill_excludes() -> tuple[set, set, set]:
+    """(paths, globs, roots) из settings.json: пути/глобы, исключённые фильтрами
+    `skills` (docs packages.md: `[]` — ничего, `-path`/`!glob` — исключить, `+path`
+    — вернуть), и множество каталогов настроенных пакетов. Скин под `git/`,
+    которого нет в settings.json, — сирота: pi его не грузит вообще. unknown/npm
+    пакеты не резолвятся и ничего не исключают. Возвращает
+    {(pkg_dir, rel_path), ...}, {(pkg_dir, glob), ...}, {pkg_dir, ...}."""
     f = S.AGENT_DIR / "settings.json"
     try:
         cfg = json.loads(f.read_text(encoding="utf-8"))
     except (OSError, ValueError):
-        return set(), set()
+        return set(), set(), set()
     paths: set = set()
     globs: set = set()
+    roots: set = set()
     for pkg in cfg.get("packages", []):
         src = pkg if isinstance(pkg, str) else pkg.get("source", "")
         if not isinstance(src, str) or not src:
@@ -120,6 +122,7 @@ def package_skill_excludes() -> tuple[set, set]:
         root = _pkg_dir(src)
         if root is None:
             continue
+        roots.add(root)
         filters = pkg.get("skills") if isinstance(pkg, dict) else None
         if isinstance(filters, list):
             if not filters:
@@ -139,7 +142,7 @@ def package_skill_excludes() -> tuple[set, set]:
                     globs.add((root, pat[1:].lstrip("./")))
                 # голый паттерн — сужение (включает только его); не наш случай:
                 # считаем conservatively, что без него всё живое
-    return paths, globs
+    return paths, globs, roots
 
 
 def _excluded(p: Path, excl_paths: set, excl_globs: set) -> bool:
@@ -164,7 +167,8 @@ def _excluded(p: Path, excl_paths: set, excl_globs: set) -> bool:
 
 
 def skill_entries() -> list[dict]:
-    excl_paths, excl_globs = package_skill_excludes()
+    excl_paths, excl_globs, pkg_roots = package_skill_excludes()
+    git_root = S.AGENT_DIR / "git"
     seen: dict[str, dict] = {}
     roots = [S.AGENT_DIR] + [r for r in EXTRA_SKILL_ROOTS if r.exists()]
     for root in roots:
@@ -185,13 +189,16 @@ def skill_entries() -> list[dict]:
                 name = fm.get("name") or p.parent.name
                 desc = fm["description"]
                 always = (SKILL_MARKUP + len(name) + len(desc) + len(str(p)))
+                # скилл под git/ вне настроенного пакета — сирота: pi его не грузит
+                orphan = (git_root in p.parents) and not any(
+                    str(p).startswith(str(r) + "/") or p == r for r in pkg_roots)
                 seen[str(p)] = {
                     "name": name,
                     "path": str(p),
                     "description_chars": len(desc),
                     "always_on_chars": always,
                     "body_chars": len(body),
-                    "excluded": _excluded(p, excl_paths, excl_globs),
+                    "excluded": orphan or _excluded(p, excl_paths, excl_globs),
                 }
     # pi держит один скилл на имя (первый выигрывает), дубли — коллизия;
     # при коллизии неисключённая копия важнее исключённой (иначе фильтр в одном
