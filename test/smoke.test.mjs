@@ -13,6 +13,11 @@ import { createJiti } from "jiti";
 import { isolateGuardEnv } from "./env.mjs";
 isolateGuardEnv();
 
+// Прогон из панели подагента приносит PI_SUBAGENTS_CHILD_ID: расширение в дочернем режиме не
+// регистрирует инструменты, и smoke падал на чистом дереве. Тест проверяет родительский режим.
+const savedChildId = process.env.PI_SUBAGENTS_CHILD_ID;
+delete process.env.PI_SUBAGENTS_CHILD_ID;
+
 // Изолируем agent dir (guard-state.json пишется в <agentDir>/ — не в реальный ~/.pi/agent).
 const guardAgentDir = join(tmpdir(), `pi-guard-state-test-${process.pid}`);
 process.env.PI_CODING_AGENT_DIR = guardAgentDir;
@@ -673,6 +678,8 @@ await check("guard-state: новая сессия (startup) сбрасывает
 	await piCont.handlers.session_start({ type: "session_start", reason: "startup" }, contCtx);
 	if (readBash().rmAllowed !== true) throw new Error("startup с историей (pi -c) сбросил состояние (а должен восстановить): " + JSON.stringify(readBash()));
 });
+
+if (savedChildId !== undefined) process.env.PI_SUBAGENTS_CHILD_ID = savedChildId;
 
 console.log(results.join("\n"));
 const failed = results.filter((r) => r.startsWith("FAIL"));
