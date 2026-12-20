@@ -110,6 +110,11 @@ await check("remainingEnabled: после отправки живут тольк
 });
 
 // --- данные реального каталога: взаимоисключающие пары ---
+await check("данные: sticky ровно на режимных сниппетах", () => {
+	const { snippets } = loadSnippets();
+	const sticky = snippets.filter((s) => s.sticky).map((s) => s.id).sort();
+	eq(sticky, ["concise.md", "no-git.md", "product-manager.md", "push-ci.md", "russian.md"], "набор sticky");
+});
 await check("данные: три пары сниппетов с общими группами", () => {
 	const { snippets, skipped } = loadSnippets();
 	eq(skipped, [], "в репозитории не должно быть неразобранных сниппетов");
