@@ -97,5 +97,20 @@ await check("applyToggle: пустая group не является группо�
 	eq([...w].sort(), ["e1.md", "e2.md"], "оба должны остаться");
 });
 
+// --- данные реального каталога: взаимоисключающие пары ---
+await check("данные: три пары сниппетов с общими группами", () => {
+	const { snippets, skipped } = loadSnippets();
+	eq(skipped, [], "в репозитории не должно быть неразобранных сниппетов");
+	const group = (id) => snippets.find((s) => s.id === id)?.group;
+	for (const pair of [
+		["design-new.md", "design-improve.md"],
+		["insights-run.md", "insights-ledger.md"],
+		["feature-gate.md", "diagnose-report.md"],
+	]) {
+		const g = group(pair[0]);
+		assert(g && g === group(pair[1]), `${pair.join("/")}: группы не совпадают (${group(pair[0])} / ${group(pair[1])})`);
+	}
+});
+
 console.log(results.join("\n"));
 if (results.some((r) => r.startsWith("FAIL"))) process.exit(1);
