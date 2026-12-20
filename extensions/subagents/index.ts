@@ -324,6 +324,7 @@ async function finishSubagent(r: RunningSubagent, sidecar: ExitSidecar | { type:
 		try {
 			await ensureBackend().close(r.surface);
 		} catch {}
+		dropPaneRecord(r);
 	}
 
 	running.delete(r.id);
@@ -439,6 +440,31 @@ export function findStaleResumedEntry(
 ): { id: string; sessionFile: string; finished: boolean } | undefined {
 	for (const e of entries) if (e.sessionFile === sessionFile && e.id !== newId && !e.finished) return e;
 	return undefined;
+}
+
+// ── след панели (для уборщика панелей-сирот) ──
+
+/** Путь следа: у пути активности суффикс `.activity.json` заменяется на `.pane`; в файле одна строка — pane id. */
+export function paneRecordFile(activityFile: string): string {
+	return activityFile.replace(/\.activity\.json$/, "") + ".pane";
+}
+
+/**
+ * След пишется сразу после успешного createSurface: панель уже есть, pi ещё
+ * может не подняться — след нужен уборщику и в этом случае. Ошибки fs глотаем:
+ * след — удобство, а не условие жизни ребёнка.
+ */
+export function writePaneRecord(r: { activityFile: string }, paneId: string): void {
+	try {
+		writeFileSync(paneRecordFile(r.activityFile), `${paneId}\n`, "utf8");
+	} catch {}
+}
+
+/** Удаляет след там, где зовётся close; отсутствующий файл — не ошибка (лишний drop допустим). */
+export function dropPaneRecord(r: { activityFile: string }): void {
+	try {
+		unlinkSync(paneRecordFile(r.activityFile));
+	} catch {}
 }
 
 async function watchTick(): Promise<void> {
@@ -755,6 +781,8 @@ export async function spawnAgentInternal(params: SpawnParams, pi: ExtensionAPI):
 		return { ok: false, error: `Failed to create tmux surface: ${(err as Error).message}`, code: "backend" };
 	}
 	r.surface = surface;
+	// Панель есть, pi ещё может не подняться — след обязан существовать уже сейчас.
+	writePaneRecord(r, surface.target);
 
 	let systemPromptFile: string | undefined;
 	const systemPrompt = [def?.body || params.systemPrompt, autoExit ? FINAL_REPORT_PROMPT : COMPLETION_PROTOCOL_PROMPT]
@@ -792,6 +820,7 @@ export async function spawnAgentInternal(params: SpawnParams, pi: ExtensionAPI):
 		try {
 			await ensureBackend().close(surface);
 		} catch {}
+		dropPaneRecord(r);
 		return { ok: false, error: `Failed to launch sub-agent: ${(err as Error).message}`, code: "error" };
 	}
 
@@ -993,6 +1022,7 @@ export default function subagentsExtension(pi: ExtensionAPI): void {
 				try {
 					void ensureBackend().close(r.surface);
 				} catch {}
+				dropPaneRecord(r);
 			}
 			running.clear();
 			return;
@@ -1206,6 +1236,8 @@ export default function subagentsExtension(pi: ExtensionAPI): void {
 				return { content: [{ type: "text", text: `Failed to create tmux surface: ${(err as Error).message}` }], details: td({ error: "surface" }) };
 			}
 			r.surface = surface;
+			// См. spawn-путь: след нужен сразу после создания панели.
+			writePaneRecord(r, surface.target);
 
 			const script = buildLaunchScript({
 				r,
@@ -1229,6 +1261,7 @@ export default function subagentsExtension(pi: ExtensionAPI): void {
 				try {
 					await ensureBackend().close(surface);
 				} catch {}
+				dropPaneRecord(r);
 				return { content: [{ type: "text", text: `Resume failed: ${(err as Error).message}` }], details: td({ error: (err as Error).message }) };
 			}
 			return {

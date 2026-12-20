@@ -15,7 +15,7 @@ const session = jiti("../extensions/subagents/session.ts");
 const { createTmuxBackend } = jiti("../extensions/subagents/tmux-backend.ts");
 const ext = jiti("../extensions/subagents/index.ts");
 const child = jiti("../extensions/subagents/child.ts");
-const { buildLaunchScript, classifyPhase, waitForShellReady, renderDoctorReport, resultText, nextStallAction, closesSurfacesOnShutdown } = ext;
+const { buildLaunchScript, classifyPhase, waitForShellReady, renderDoctorReport, resultText, nextStallAction, closesSurfacesOnShutdown, paneRecordFile, writePaneRecord, dropPaneRecord } = ext;
 
 const results = [];
 async function check(name, fn) {
@@ -533,6 +533,21 @@ await check("launch script: spawning + allowlist включает spawn-тулз
 	const s2 = buildLaunchScript({ r: makeRunning(), def: denyOnly, params: { task: "x" }, childCwd: "/p", model: undefined, childSessionFile: "/s.jsonl", autoExit: true });
 	assert(s2.includes("--exclude-tools spawn_agent,agents_list,interrupt_agent,resume_agent,edit"), "parent+deny: " + s2);
 	assert((s2.match(/-e /g) || []).length === 1, "без spawning — только -e child: " + (s2.match(/-e /g) || []).length);
+});
+
+// ── след панели (pane id) для уборщика сирот ──
+
+await check("pane record путь и цикл", () => {
+	assert(paneRecordFile("/tmp/x/repro-a1.activity.json") === "/tmp/x/repro-a1.pane", "имя следа");
+	const dir = mkdtempSync(join(tmpdir(), "sub-pane-"));
+	const r = { id: "a1", activityFile: join(dir, "repro-a1.activity.json") };
+	writePaneRecord(r, "%42");
+	assert(readFileSync(join(dir, "repro-a1.pane"), "utf8").trim() === "%42", "содержимое — pane id");
+	writePaneRecord(r, "%43");
+	assert(readFileSync(join(dir, "repro-a1.pane"), "utf8").trim() === "%43", "повторная запись перезаписывает");
+	dropPaneRecord(r);
+	dropPaneRecord(r);
+	assert(!existsSync(join(dir, "repro-a1.pane")), "удалено");
 });
 
 // ── v2: readChildUsage (инкрементальный сбор токенов/стоимости) ──
