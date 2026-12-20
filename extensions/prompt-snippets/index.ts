@@ -29,6 +29,8 @@ interface Snippet {
 	description: string;
 	placement: "prepend" | "append";
 	order: number;
+	/** Имя взаимоисключающей группы; пустая/whitespace — не группа. */
+	group?: string;
 	body: string;
 }
 
@@ -42,7 +44,7 @@ export function transformable(text: string): boolean {
 	return !t.startsWith("/") && !t.startsWith("!");
 }
 
-function parseSnippet(filename: string, raw: string): Snippet | null {
+export function parseSnippet(filename: string, raw: string): Snippet | null {
 	const match = raw.match(/^---\r?\n([\s\S]*?)\r?\n---\r?\n?([\s\S]*)$/);
 	if (!match) return null;
 
@@ -62,28 +64,54 @@ function parseSnippet(filename: string, raw: string): Snippet | null {
 		description: meta.description ?? "",
 		placement: meta.placement === "prepend" ? "prepend" : "append",
 		order: Number.isFinite(parsedOrder) ? parsedOrder : 9999,
+		group: (meta.group ?? "").trim() || undefined,
 		body,
 	};
 }
 
-/** Загружает все сниппеты: группа prepend первой, append последней, внутри — по (order, name). */
-function loadSnippets(): Snippet[] {
-	if (!existsSync(snippetsDir)) return [];
+/**
+ * Загружает все сниппеты: группа prepend первой, append последней, внутри — по (order, name).
+ * skipped — имена .md-файлов, которые не разобраны (нет frontmatter / пустое тело / не читается).
+ */
+export function loadSnippets(dir: string = snippetsDir): { snippets: Snippet[]; skipped: string[] } {
+	const skipped: string[] = [];
+	if (!existsSync(dir)) return { snippets: [], skipped };
 	const snippets: Snippet[] = [];
-	for (const file of readdirSync(snippetsDir)) {
+	for (const file of readdirSync(dir)) {
 		if (!file.toLowerCase().endsWith(".md")) continue;
 		try {
-			const snippet = parseSnippet(file, readFileSync(join(snippetsDir, file), "utf8"));
+			const snippet = parseSnippet(file, readFileSync(join(dir, file), "utf8"));
 			if (snippet) snippets.push(snippet);
+			else skipped.push(file);
 		} catch {
-			// Пропускаем нечитаемые файлы
+			skipped.push(file);
 		}
 	}
 	const byOrder = (a: Snippet, b: Snippet) => a.order - b.order || a.name.localeCompare(b.name);
-	return [
-		...snippets.filter((s) => s.placement === "prepend").sort(byOrder),
-		...snippets.filter((s) => s.placement === "append").sort(byOrder),
-	];
+	return {
+		snippets: [
+			...snippets.filter((s) => s.placement === "prepend").sort(byOrder),
+			...snippets.filter((s) => s.placement === "append").sort(byOrder),
+		],
+		skipped,
+	};
+}
+
+/**
+ * Переключение сниппета в рабочей копии: включение гасит соседей по той же
+ * непустой группе (взаимоисключающие режимы), выключение ничего не включает.
+ */
+export function applyToggle(working: Set<string>, snippet: Snippet, all: Snippet[]): void {
+	if (working.has(snippet.id)) {
+		working.delete(snippet.id);
+		return;
+	}
+	if (snippet.group) {
+		for (const s of all) {
+			if (s.id !== snippet.id && s.group === snippet.group) working.delete(s.id);
+		}
+	}
+	working.add(snippet.id);
 }
 
 export default function (pi: ExtensionAPI) {
@@ -91,6 +119,14 @@ export default function (pi: ExtensionAPI) {
 	let snippets: Snippet[] = [];
 	// Ids текущих включённых сниппетов. Сбрасываются после каждой отправки и при старте сессии.
 	let enabled = new Set<string>();
+	// Имена .md, не разобранных на последнем сканировании — видны в меню.
+	let skippedFiles: string[] = [];
+
+	function reloadSnippets(): void {
+		const loaded = loadSnippets();
+		snippets = loaded.snippets;
+		skippedFiles = loaded.skipped;
+	}
 
 	function updateWidget(ctx: ExtensionContext) {
 		if (!ctx.hasUI || ctx.mode !== "tui") return;
@@ -120,7 +156,7 @@ export default function (pi: ExtensionAPI) {
 			return;
 		}
 
-		snippets = loadSnippets();
+		reloadSnippets();
 		// Выкидываем переключатели для сниппетов, которых больше нет на диске.
 		enabled = new Set([...enabled].filter((id) => snippets.some((s) => s.id === id)));
 
@@ -243,6 +279,9 @@ export default function (pi: ExtensionAPI) {
 						...content,
 						"",
 						truncateToWidth(theme.fg("dim", ` ${hints}`), width),
+						...(mode === "list" && skippedFiles.length > 0
+							? [truncateToWidth(theme.fg("error", `не разобраны: ${skippedFiles.join(", ")}`), width)]
+							: []),
 						theme.fg("accent", "─".repeat(width)),
 					];
 				},
@@ -256,9 +295,7 @@ export default function (pi: ExtensionAPI) {
 							cursor = (cursor + 1) % items.length;
 							tui.requestRender();
 						} else if (matchesKey(data, Key.space)) {
-							const id = items[cursor].id;
-							if (working.has(id)) working.delete(id);
-							else working.add(id);
+							applyToggle(working, items[cursor], snippets);
 							tui.requestRender();
 						} else if (matchesKey(data, Key.tab)) {
 							mode = "preview";
@@ -293,7 +330,7 @@ export default function (pi: ExtensionAPI) {
 
 	pi.on("session_start", (_event, ctx) => {
 		enabled = new Set();
-		snippets = loadSnippets();
+		reloadSnippets();
 		if (!existsSync(snippetsDir)) mkdirSync(snippetsDir, { recursive: true });
 		updateWidget(ctx);
 	});
@@ -307,7 +344,7 @@ export default function (pi: ExtensionAPI) {
 		// дождутся следующего обычного сообщения.
 		if (!transformable(event.text)) return;
 
-		snippets = loadSnippets();
+		reloadSnippets();
 		const active = snippets.filter((s) => enabled.has(s.id));
 		enabled = new Set();
 		updateWidget(ctx);
