@@ -15,7 +15,7 @@ const session = jiti("../extensions/subagents/session.ts");
 const { createTmuxBackend } = jiti("../extensions/subagents/tmux-backend.ts");
 const ext = jiti("../extensions/subagents/index.ts");
 const child = jiti("../extensions/subagents/child.ts");
-const { buildLaunchScript, classifyPhase, waitForShellReady, renderDoctorReport, resultText, nextStallAction, closesSurfacesOnShutdown, paneRecordFile, writePaneRecord, dropPaneRecord, orphanCandidate, sweepPaneRecords, isShellCmd, ORPHAN_GRACE_MS } = ext;
+const { buildLaunchScript, classifyPhase, waitForShellReady, renderDoctorReport, resultText, nextStallAction, closesSurfacesOnShutdown, paneRecordFile, writePaneRecord, dropPaneRecord, orphanCandidate, trailPointsToForeignPane, sweepPaneRecords, isShellCmd, ORPHAN_GRACE_MS } = ext;
 
 const results = [];
 async function check(name, fn) {
@@ -555,7 +555,7 @@ await check("pane record путь и цикл", () => {
 // now-age = 1000 => метка написана при t=1000 с, допуск tmux даёт markSec = 1002
 const CAND = (pane, over = {}) => orphanCandidate({
 	paneId: "%1", nowMs: 1_300_000, ageMs: 300_000, graceMs: 120_000, selfPane: "%0",
-	panes: new Map([["%1", { dead: false, cmd: "zsh", createdSec: 900, ...pane }]]),
+	panes: new Map([["%1", { dead: false, cmd: "zsh", createdSec: 900, watched: false, ...pane }]]),
 	isShell: isShellCmd,
 	...over,
 });
@@ -574,6 +574,13 @@ await check("orphan: живая панель, своя панель, старт 
 	assert(!orphanCandidate({ paneId: "%0", nowMs: 1_300_000, ageMs: 300_000, graceMs: 120_000, selfPane: "%0", panes: new Map([["%0", { dead: false, cmd: "zsh", createdSec: 1 }]]), isShell: isShellCmd }), "свою панель не трогаем");
 	assert(!orphanCandidate({ paneId: "%1", nowMs: 1_300_000, ageMs: 5_000, graceMs: ORPHAN_GRACE_MS, selfPane: "%0", panes: new Map([["%1", { dead: false, cmd: "zsh", createdSec: 1 }]]), isShell: isShellCmd }), "моложе grace — старт");
 	assert(!orphanCandidate({ paneId: "%7", nowMs: 1_300_000, ageMs: 300_000, graceMs: 120_000, selfPane: "%0", panes: new Map([["%1", { dead: false, cmd: "zsh", createdSec: 1 }]]), isShell: isShellCmd }), "панели нет в снимке");
+});
+
+await check("orphan: в панель смотрят — не закрываем", () => {
+	// оболочка старше grace, но в панель смотрит прикреплённый клиент
+	assert(!CAND({ watched: true }), "watched — человек работает в панели, не трогаем");
+	assert(CAND({ watched: false }), "тот же контент без взгляда — кандидат");
+	assert(!CAND({ dead: true, watched: true }), "мёртвая, но под взглядом — всё равно не трогаем");
 });
 
 await check("sweep: закрывает ровно сироту, битый след и след пропавшей панели", () => {
@@ -606,16 +613,35 @@ await check("sweep: close бросил — след остаётся", () => {
 	rmSync(dir, { recursive: true, force: true });
 });
 
+await check("sweep: след на свежую панель (переиспользованный id) — след снят, закрытий ноль", () => {
+	const dir = mkdtempSync(join(tmpdir(), "sub-sweep-foreign-"));
+	const p = join(dir, "repro-a1.pane");
+	writeFileSync(p, "%1\n");
+	const t = new Date(Date.now() - 300_000);
+	utimesSync(p, t, t); // след 5-минутной давности
+	// та же %1, но СОЗДАНА сейчас => под следом сидит свежая чужая панель
+	const panes = new Map([["%1", { dead: false, cmd: "zsh", createdSec: Math.floor(Date.now() / 1000), watched: false }]]);
+	assert(trailPointsToForeignPane(panes.get("%1"), Date.now(), 300_000), "предикат сработал");
+	const calls = [];
+	const closed = sweepPaneRecords(dir, panes, Date.now(), 120_000, "", isShellCmd, (id) => calls.push(id));
+	assert(closed.length === 0 && calls.length === 0, `закрытий не было, а то ${JSON.stringify(calls)}`);
+	assert(!existsSync(p), "чужой след никогда не станет нашим — снят");
+	rmSync(dir, { recursive: true, force: true });
+});
+
 await check("tmux: listPanes — один вызов и разбор снимка", async () => {
 	const calls = [];
 	const backend = createTmuxBackend({
-		runner: (args) => { calls.push(args); return "%1|0|zsh|100\n%2|1|node|200\n"; },
+		runner: (args) => { calls.push(args); return "%1|0|zsh|100|0|1|1\n%2|1|node|200|1|1|1\n%3|0|zsh||1|1|1\n"; },
 		env: { TMUX_PANE: "%0" },
 	});
 	const panes = await backend.listPanes();
 	assert(calls.length === 1 && calls[0][0] === "list-panes" && calls[0].includes("-a"), `один list-panes -a, а не ${JSON.stringify(calls)}`);
 	assert(panes.get("%1").cmd === "zsh" && panes.get("%1").dead === false && panes.get("%1").createdSec === 100, "%1 разобрана");
+	assert(panes.get("%1").watched === false, "%1: клиент не прикреплён — не watched");
 	assert(panes.get("%2").dead === true && panes.get("%2").createdSec === 200, "%2 мертва");
+	assert(panes.get("%2").watched === true, "%2: прикреплён + активное окно + активная панель");
+	assert(!panes.has("%3"), "пустой pane_created — панель не верифицируема, в снимок не попала");
 	const empty = await createTmuxBackend({ runner: () => { throw new Error("нет tmux"); }, env: {} }).listPanes();
 	assert(empty.size === 0, "tmux недоступен — пустая карта");
 });

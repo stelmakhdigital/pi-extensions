@@ -481,12 +481,18 @@ export const SHELL_COMMANDS: Set<string> = new Set(["zsh", "bash", "sh", "fish",
 /** Оболочка ли это: список плюс login-форма (`tmux` показывает её как argv[0] с дефисом). */
 export const isShellCmd = (cmd: string): boolean => SHELL_COMMANDS.has(cmd) || cmd.startsWith("-");
 
+/** След указывает на панель, созданную СВЕЖЕЕ метки => pane id переиспользован (сервер tmux
+ *  перезапустили). Такую панель не трогаем, а след больше никогда не станет нашим — его снимаем. */
+export function trailPointsToForeignPane(p: PaneInfo, nowMs: number, ageMs: number): boolean {
+	return p.createdSec > Math.floor((nowMs - ageMs) / 1000) + 2; // допуск округления tmux до секунды
+}
+
 /**
  * Кандидат на закрытие: панель мертва ИЛИ в ней снова оболочка, следу старше grace,
- * это не наша панель, и панель НЕ моложе следа. Последнее — защита от переиспользования
- * pane id: после рестарта tmux-сервера адреса идут с %0, и под нашим следом может сидеть
- * свежая чужая оболочка. Всё, что не оболочка и не мертво (vim, node), живым считаем
- * консервативно — чужое не убиваем.
+ * это не наша панель, панель НЕ моложе следа и в неё никто не смотрит. Возраст — защита от
+ * переиспользования pane id: после рестарта tmux-сервера адреса идут с %0, и под нашим следом
+ * может сидеть свежая чужая оболочка. Всё, что не оболочка и не мертво (vim, node), живым
+ * считаем консервативно — чужое не убиваем.
  */
 export function orphanCandidate(o: {
 	paneId: string;
@@ -500,9 +506,9 @@ export function orphanCandidate(o: {
 	if (o.paneId === o.selfPane) return false;
 	const p = o.panes.get(o.paneId);
 	if (!p) return false; // панели уже нет — молча уберём след
+	if (p.watched) return false; // человек смотрит в панель — не закрываем; уйдёт — закроем в следующий свип
 	if (o.ageMs < o.graceMs) return false; // стартующий ребёнок
-	const markSec = Math.floor((o.nowMs - o.ageMs) / 1000) + 2; // допуск округления tmux до секунды
-	if (p.createdSec > markSec) return false; // панель новее следа => не наша
+	if (trailPointsToForeignPane(p, o.nowMs, o.ageMs)) return false; // панель новее следа => не наша
 	return p.dead || o.isShell(p.cmd);
 }
 
@@ -540,6 +546,11 @@ export function sweepPaneRecords(
 		}
 		if (!panes.has(paneId)) {
 			try { unlinkSync(file); } catch {} // панели нет в tmux — след долой, шума нет
+			continue;
+		}
+		const p = panes.get(paneId)!;
+		if (trailPointsToForeignPane(p, nowMs, ageMs)) {
+			try { unlinkSync(file); } catch {} // след навсегда чужой — молча снимаем, панели не касаемся
 			continue;
 		}
 		if (!orphanCandidate({ paneId, nowMs, ageMs, graceMs, selfPane, panes, isShell })) continue;

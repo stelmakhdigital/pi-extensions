@@ -113,14 +113,28 @@ export function createTmuxBackend(options: TmuxBackendOptions = {}): MuxBackend 
 			const out = new Map<string, PaneInfo>();
 			let raw = "";
 			try {
-				raw = tmux("list-panes", "-a", "-F", "#{pane_id}|#{pane_dead}|#{pane_current_command}|#{pane_created}");
+				raw = tmux(
+					"list-panes",
+					"-a",
+					"-F",
+					"#{pane_id}|#{pane_dead}|#{pane_current_command}|#{pane_created}|#{session_attached}|#{window_active}|#{pane_active}",
+				);
 			} catch {
 				return out;
 			}
 			for (const line of raw.split("\n")) {
-				const [id, dead, cmd = "", created = ""] = line.split("|");
-				if (!id.startsWith("%")) continue;
-				out.set(id, { dead: dead === "1", cmd, createdSec: Number(created) || 0 });
+				const [id, dead, cmd = "", created = "", attached = "", winActive = "", paneActive = ""] = line.split("|");
+				const createdSec = Number(created);
+				// Возраст — условие безопасности. tmux не дал его (пусто/не число/ноль) => панель
+				// не верифицируема: не добавляем её в снимок, уборщик по такому id решений не принимает.
+				if (!id?.startsWith("%") || created === "" || !Number.isFinite(createdSec) || createdSec <= 0) continue;
+				out.set(id, {
+					dead: dead === "1",
+					cmd,
+					createdSec,
+					// «в панель смотрят»: клиент прикреплён к сессии + это активное окно + активная панель
+					watched: attached === "1" && winActive === "1" && paneActive === "1",
+				});
 			}
 			return out;
 		},

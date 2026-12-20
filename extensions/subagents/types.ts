@@ -40,6 +40,8 @@ export interface PaneInfo {
 	dead: boolean;
 	cmd: string;
 	createdSec: number;
+	/** Клиент смотрит в эту панель прямо сейчас (прикреплён + активное окно + активная панель). */
+	watched: boolean;
 }
 
 export type SubagentPhase = "starting" | "active" | "waiting" | "stalled";
