@@ -309,6 +309,26 @@ await check("пароль в строке подключения маскиру�
 	assert(text.includes("app:[скрыто:url-password]@db") && !text.includes("hunter2pass"), "пароль в URL не скрыт: " + text);
 });
 
+await check("host:port без @ и go test PASS не маскируются, DB_PASS маскируется", async () => {
+	const pi = load("label");
+	const out = "GET http://localhost:4317/v1/traces 200\nhttp://127.0.0.1:3200/api/echo\n--- PASS: TestSnapshotAttributes (0.00s)\n";
+	const res = await pi.handlers.tool_result(bashResult("curl -s http://localhost:4317/ready && go test ./...", out), makeCtx());
+	const text = textOf(res);
+	assert(text.includes("http://localhost:4317/v1/traces") && text.includes("127.0.0.1:3200/api/echo"), "host:port замаскирован: " + text);
+	assert(text.includes("--- PASS: TestSnapshotAttributes"), "go test PASS замаскирован: " + text);
+	const pass = textOf(await pi.handlers.tool_result(bashResult("cat .env", "DB_PASS=hunter2secret\n"), makeCtx()));
+	assert(pass.includes("[скрыто:db_pass]") && !pass.includes("hunter2secret"), "DB_PASS не маскируется: " + pass);
+});
+
+await check("числовые и точечные значения кода не маскируются", async () => {
+	const pi = load("label");
+	const out = "requestOptions={maxTokens:Math.min(4096,mode)}\nconfig: max_tokens: 128000000\n";
+	const res = await pi.handlers.tool_result(bashResult("grep -rn maxTokens dist/", out), makeCtx());
+	assert(res === undefined, "код замаскирован: " + textOf(res));
+	const leak = textOf(await pi.handlers.tool_result(bashResult("cat out.log", "API_TOKEN=abcdefghij1234567890\n"), makeCtx()));
+	assert(leak.includes("[скрыто:api_token]"), "токен рядом с кодом не замаскирован: " + leak);
+});
+
 await check("redactAllow сохраняет фикстуру, redact: off не маскирует", async () => {
 	injConfig({ redactAllow: ["AKIAIOSFODNN7EXAMPLE"] });
 	const kept = await load("label").handlers.tool_result(bashResult("cat fixtures.txt", "AKIAIOSFODNN7EXAMPLE"), makeCtx());

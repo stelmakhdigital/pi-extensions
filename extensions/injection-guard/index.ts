@@ -146,8 +146,15 @@ const SECRET_SHAPES: Array<[string, RegExp]> = [
 	["private-key", /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----/g],
 ];
 
-/** Пароль в строке подключения: postgres://user:hunter2@host -> user:[скрыто]@host */
-const URL_PASSWORD_RE = /(:\/\/[^/\s:@"']{1,64}:)([^@\s"']{4,})/g;
+/**
+ * Пароль в строке подключения: postgres://user:hunter2@host -> user:[скрыто]@host.
+ * `@` после значения обязателен и `/` внутри запрещён: без этого маскировался
+ * любой `http://host:4317/путь` (порт принимался за пароль — 331 ложный хит за
+ * неделю, модель один раз перенесла `[скрыто:url-password]` в исходник).
+ * shortcut: пароль с `/` внутри не маскируется; в дампах такие значения обычно
+ * URL-encoded (%2F), ложных проходов из-за этого не наблюдалось.
+ */
+const URL_PASSWORD_RE = /(:\/\/[^/\s:@"']{1,64}:)([^/\s@"']{4,})@/g;
 
 /**
  * Кандидаты `КЛЮЧ=значение`; имя всё равно проверяется ASSIGN_KEY_RE. Скобки
@@ -159,10 +166,20 @@ const ASSIGN_RE =
 	/\b([A-Za-z0-9_]*(?:token|secret|password|passwd|pass|api[-_]?key|apikey|access[-_]?key|private[-_]?key|credential|authorization)[A-Za-z0-9_]*)\b(\s*[=:]\s*)(["'`]?)(?:(Bearer|Basic|Token)\s+)?([^\s"'`,;()<>()\[\]{}]{8,})/gi;
 
 /**
- * Имя ключа, в котором значение — учётные данные. `PASS` только на конце имени:
- * `BYPASS_CACHE=...` ключом не считается.
+ * Имя ключа, в котором значение — учётные данные. `PASS` только на конце длиннее
+ * 4 символов имени: `BYPASS_CACHE=...` не ключ (нет хвоста), `--- PASS: TestFoo`
+ * из вывода go test — тоже (статус-слово, 26 ложных хитов за неделю), а
+ * `DB_PASS=...` остаётся.
  */
-const ASSIGN_KEY_RE = /(TOKEN|SECRET|PASSWORD|PASSWD|CREDENTIAL|AUTHORIZATION|API_?KEY|ACCESS_KEY|PRIVATE_KEY|PASS$)/i;
+const ASSIGN_KEY_RE = /(TOKEN|SECRET|PASSWORD|PASSWD|CREDENTIAL|AUTHORIZATION|API_?KEY|ACCESS_KEY|PRIVATE_KEY|[A-Za-z0-9_]PASS$)/i;
+
+/**
+ * Значение — код или число, не секрет: `maxTokens:Math.min`, `max_tokens: 128000000`.
+ * В grep-выводе исходников такие ключи встречаются чаще, чем настоящие токены,
+ * и их маскирование ломает чтение кода.
+ * shortcut: чисто числовой секрет из 8+ цифр не маскируется.
+ */
+const CODE_VALUE_RE = /^(?:\d+|[A-Za-z_$][\w$]*(?:\.[\w$]+)+)$/;
 
 /** Дамп окружения/конфига: там секреты сидят в ключах вида FOO_API_TOKEN. */
 const DUMP_CMD_RE = /^\s*(?:env|printenv\b|export\s+-p\b|set\s*\|)|\bgit\s+config\b[^\n]*--list|(?:^|[\s'"/])(?:\.env|\.npmrc|\.pypirc)(?:$|[\s.])/i;
@@ -208,10 +225,10 @@ function redactSecrets(text: string, dump: boolean, allow: RegExp[]): { text: st
 	out = out.replace(URL_PASSWORD_RE, (m, prefix: string, password: string) => {
 		if (skip(password) || isPlaceholder(password)) return m;
 		hits.push("url-password");
-		return `${prefix}[скрыто:url-password]`;
+		return `${prefix}[скрыто:url-password]@`;
 	});
 	out = out.replace(ASSIGN_RE, (m, key: string, sep: string, quote: string, scheme: string | undefined, value: string) => {
-		if (!ASSIGN_KEY_RE.test(key) || skip(value) || isPlaceholder(value) || value.startsWith(MASK_PREFIX)) return m;
+		if (!ASSIGN_KEY_RE.test(key) || skip(value) || isPlaceholder(value) || CODE_VALUE_RE.test(value) || value.startsWith(MASK_PREFIX)) return m;
 		if (dump && !secretKeyName(key)) return m; // в дампе — только похожие на учётки имена (PATH/HOME не трогаем)
 		hits.push(key.toLowerCase());
 		return `${key}${sep}${quote}${scheme ? `${scheme} ` : ""}[скрыто:${key.toLowerCase()}]`;
