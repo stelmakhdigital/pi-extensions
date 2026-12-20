@@ -324,7 +324,9 @@ async function finishSubagent(r: RunningSubagent, sidecar: ExitSidecar | { type:
 		try {
 			await ensureBackend().close(r.surface);
 		} catch {}
-		dropPaneRecord(r);
+		// close глотает любые ошибки («уже нет»), поэтому след снимаем только по факту
+		// отсутствия панели: упавший kill-pane иначе оставил бы живую панель без следа.
+		if (!(await ensureBackend().isAlive(r.surface))) dropPaneRecord(r);
 	}
 
 	running.delete(r.id);
@@ -820,7 +822,7 @@ export async function spawnAgentInternal(params: SpawnParams, pi: ExtensionAPI):
 		try {
 			await ensureBackend().close(surface);
 		} catch {}
-		dropPaneRecord(r);
+		if (!(await ensureBackend().isAlive(surface))) dropPaneRecord(r);
 		return { ok: false, error: `Failed to launch sub-agent: ${(err as Error).message}`, code: "error" };
 	}
 
@@ -1019,10 +1021,12 @@ export default function subagentsExtension(pi: ExtensionAPI): void {
 		if (closesSurfacesOnShutdown(event.reason)) {
 			for (const r of [...running.values()]) {
 				if (r.finished) continue;
-				try {
-					void ensureBackend().close(r.surface);
-				} catch {}
-				dropPaneRecord(r);
+				// обработчик не async (пи ждёт его синхронно) — проверка «панели нет» в then-цепочке
+				const b = ensureBackend();
+				b.close(r.surface)
+					.then(() => b.isAlive(r.surface))
+					.then((alive) => { if (!alive) dropPaneRecord(r); })
+					.catch(() => {});
 			}
 			running.clear();
 			return;
@@ -1260,8 +1264,8 @@ export default function subagentsExtension(pi: ExtensionAPI): void {
 				updateWidget();
 				try {
 					await ensureBackend().close(surface);
+					if (!(await ensureBackend().isAlive(surface))) dropPaneRecord(r);
 				} catch {}
-				dropPaneRecord(r);
 				return { content: [{ type: "text", text: `Resume failed: ${(err as Error).message}` }], details: td({ error: (err as Error).message }) };
 			}
 			return {
