@@ -100,5 +100,16 @@ check("session-insights SKILL.md содержит перенесённые пр�
 	}
 });
 
+// concise не отменяет отчётные контракты; AGENTS.md не создаётся сам
+check("concise — без запрета подробностей", () => {
+	const body = bodyOf("concise.md");
+	assert(!body.includes("только если спросят"), "«только если спросят» отменяет отчёты plan-reports/design");
+});
+check("product-manager — AGENTS.md только пополнять", () => {
+	const body = bodyOf("product-manager.md");
+	assert(!/Создай AGENTS\.md/i.test(body), "императив самосоздания AGENTS.md");
+	assert(body.includes("не создавай его без запроса"), "потерян перенесённый запрет");
+});
+
 console.log(results.join("\n"));
 if (results.some((r) => r.startsWith("FAIL"))) process.exit(1);
