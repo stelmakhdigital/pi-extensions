@@ -2,6 +2,7 @@
  * Смоук-тест текстов сниппетов: триггер+дельта против скиллов, без пересказов.
  * Запуск: node test/prompt-snippets-content.test.mjs
  */
+import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { createJiti } from "jiti";
 
@@ -75,6 +76,29 @@ check("design-improve — KEEP/DROP/лимит", () =>
 		["трёх ширинах", "SARIF", "мини-превью", "аннотированный"],
 		2150,
 	));
+
+// insights: знание в скилле, сниппеты — только триггеры без имён скриптов
+check("insights-run — триггер без пересказа скилла", () => {
+	const body = bodyOf("insights-run.md");
+	assert(!/\.py/.test(body), "имена скриптов должны жить в SKILL.md");
+	assert(body.includes("Открой скилл session-insights (прочитай его SKILL.md)"), "потерян триггер скилла");
+	assert(body.includes(".session-insights/report-"), "потерян путь отчёта");
+	assert(body.includes("не править без моего слова"), "потерян гейт конфигов");
+	assert(Buffer.byteLength(body) <= 650, `тело ${Buffer.byteLength(body)} B > 650 B`);
+});
+check("insights-ledger — триггер без пересказа скилла", () => {
+	const body = bodyOf("insights-ledger.md");
+	assert(!/insights\.py|tools\.py|surface\.py|prune/.test(body), "перечисление скриптов в триггере");
+	assert(body.includes("session-insights"), "потерян триггер скилла");
+	assert(body.includes("таблица"), "потерян контракт выхода");
+	assert(Buffer.byteLength(body) <= 750, `тело ${Buffer.byteLength(body)} B > 750 B`);
+});
+check("session-insights SKILL.md содержит перенесённые правила", () => {
+	const skill = readFileSync(new URL("../skills/session-insights/SKILL.md", import.meta.url), "utf8");
+	for (const phrase of ["stopReason", "самозагрязнение", "relative_change"]) {
+		assert(skill.includes(phrase), `в SKILL.md нет правила «${phrase}»`);
+	}
+});
 
 console.log(results.join("\n"));
 if (results.some((r) => r.startsWith("FAIL"))) process.exit(1);
