@@ -111,5 +111,16 @@ check("product-manager — AGENTS.md только пополнять", () => {
 	assert(body.includes("не создавай его без запроса"), "потерян перенесённый запрет");
 });
 
+// debugging: триггер на скилл, собранный после RED-протокола
+check("debugging — триггер и лимит", () => {
+	const s = snippets.find((x) => x.id === "debugging.md");
+	assert(s, "нет сниппета debugging.md");
+	assert(s.body.includes("Открой скилл debugging (прочитай его SKILL.md)"), "потерян триггер скилла");
+	assert(s.body.includes("не видел падения"), "потерян red-green контракт");
+	assert(s.body.includes("Три неудачных фикса"), "потерян стоп-гейт");
+	assert(s.group === "mode", "должен быть взаимоисключающим с diagnose-report");
+	assert(Buffer.byteLength(s.body) <= 500, `тело ${Buffer.byteLength(s.body)} B > 500 B`);
+});
+
 console.log(results.join("\n"));
 if (results.some((r) => r.startsWith("FAIL"))) process.exit(1);
