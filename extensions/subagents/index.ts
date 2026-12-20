@@ -475,6 +475,10 @@ export function dropPaneRecord(r: { activityFile: string }): void {
 /** Панель закрываем, только если следа старше этого срока: меньше — это легитимный старт. */
 export const ORPHAN_GRACE_MS = 120_000;
 
+/** За один свип закрываем не больше N панелей: capture-pane и kill-pane — синхронные execFileSync,
+ *  двадцать сирот подряд это ~60 процессов и замороженный UI на секунды. Остаток — в следующий свип. */
+export const SWEEP_MAX_CLOSES = 5;
+
 /** Значения pane_current_command, когда в панели снова оболочка (login-форма с дефисом обязательна). */
 export const SHELL_COMMANDS: Set<string> = new Set(["zsh", "bash", "sh", "fish", "dash", "login"]);
 
@@ -524,7 +528,7 @@ export function sweepPaneRecords(
 	graceMs: number,
 	selfPane: string,
 	isShell: (cmd: string) => boolean,
-	close: (paneId: string, trailFile: string) => void,
+	close: (paneId: string, trailFile: string, ageMs: number) => void,
 ): string[] {
 	const closed: string[] = [];
 	let files: string[] = [];
@@ -554,7 +558,7 @@ export function sweepPaneRecords(
 			continue;
 		}
 		if (!orphanCandidate({ paneId, nowMs, ageMs, graceMs, selfPane, panes, isShell })) continue;
-		try { close(paneId, f); } catch { continue; } // close упал — след остаётся, попробуем в следующий свип
+		try { close(paneId, f, ageMs); } catch { continue; } // close упал — след остаётся, попробуем в следующий свип
 		try { unlinkSync(file); } catch {}
 		closed.push(paneId);
 	}
@@ -565,25 +569,37 @@ export function sweepPaneRecords(
  * Уборка НАШИХ осиротевших панелей: след → один снимок панелей → кандидата закрыть,
  * хвост экрана в уведомление. Чужие панели (не из нашего каталога следов) не трогаем никогда.
  */
+let sweepInFlight = false;
+
 async function sweepOrphanPanes(): Promise<void> {
-	const ctx = latestCtx;
-	const dir = artifactDir();
-	if (!ctx || !dir) return;
-	const b = ensureBackend();
-	const panes = await b.listPanes();
-	if (panes.size === 0) return; // tmux не ответил (или панелей нет) — решений не принимаем
-	const self = process.env.TMUX_PANE ?? "";
-	sweepPaneRecords(dir, panes, Date.now(), ORPHAN_GRACE_MS, self, isShellCmd, (paneId, trailFile) => {
-		const who = trailFile.replace(/\.pane$/, "").replace(/-[^-]+$/, "");
-		// capture-pane до kill-pane: бэкенд выполняет tmux-вызов синхронно внутри, поэтому
-		// порядок вызовов здесь и есть порядок действий в tmux (уведомление придёт следом).
-		void b.captureTail({ kind: "pane", target: paneId }, 8).then((tail) => {
-			ctx.ui.notify(`subagents: закрыл панель ${paneId} (${who}): pi вышел · ${tail.trimEnd().split("\n").slice(-3).join(" \u23ce ")}`, "info");
+	// session_start и тиковый свип могут пересечься: второй заход ничего нового не увидит,
+	// а синхронные tmux-вызовы сложились бы в очередь на паузу UI.
+	if (sweepInFlight) return;
+	sweepInFlight = true;
+	try {
+		const ctx = latestCtx;
+		const dir = artifactDir();
+		if (!ctx || !dir) return;
+		const b = ensureBackend();
+		const panes = await b.listPanes();
+		if (panes.size === 0) return; // tmux не ответил (или панелей нет) — решений не принимаем
+		const self = process.env.TMUX_PANE ?? "";
+		let quota = SWEEP_MAX_CLOSES;
+		sweepPaneRecords(dir, panes, Date.now(), ORPHAN_GRACE_MS, self, isShellCmd, (paneId, trailFile, ageMs) => {
+			if (quota-- <= 0) throw new Error("квота свипа исчерпана — остаток в следующий свип");
+			const who = trailFile.replace(/\.pane$/, "").replace(/-[^-]+$/, "");
+			// capture-pane до kill-pane: бэкенд выполняет tmux-вызов синхронно внутри, поэтому
+			// порядок вызовов здесь и есть порядок действий в tmux (уведомление придёт следом).
+			void b.captureTail({ kind: "pane", target: paneId }, 8).then((tail) => {
+				ctx.ui.notify(`subagents: закрыл панель ${paneId} (${who}): pi вышел ${Math.max(1, Math.round(ageMs / 60_000))} мин назад · ${tail.trimEnd().split("\n").slice(-3).join(" \u23ce ")}`, "info");
+			});
+			// shortcut: close() глотает ошибки kill-pane, так что «не закрылось» отсюда неотличимо —
+			// след снимается всегда; upgrading: сверять список панелей после close.
+			void b.close({ kind: "pane", target: paneId });
 		});
-		// shortcut: close() глотает ошибки kill-pane, так что «не закрылось» отсюда неотличимо —
-		// след снимается всегда; upgrading: сверять список панелей после close.
-		void b.close({ kind: "pane", target: paneId });
-	});
+	} finally {
+		sweepInFlight = false;
+	}
 }
 
 async function watchTick(): Promise<void> {

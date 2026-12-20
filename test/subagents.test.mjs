@@ -2,7 +2,7 @@
  * Unit tests for the subagents extension.
  * Run: node test/subagents.test.mjs
  */
-import { mkdtempSync, mkdirSync, rmSync, writeFileSync, readFileSync, existsSync, unlinkSync, appendFileSync, utimesSync } from "node:fs";
+import { mkdtempSync, mkdirSync, readdirSync, rmSync, writeFileSync, readFileSync, existsSync, unlinkSync, appendFileSync, utimesSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -15,7 +15,7 @@ const session = jiti("../extensions/subagents/session.ts");
 const { createTmuxBackend } = jiti("../extensions/subagents/tmux-backend.ts");
 const ext = jiti("../extensions/subagents/index.ts");
 const child = jiti("../extensions/subagents/child.ts");
-const { buildLaunchScript, classifyPhase, waitForShellReady, renderDoctorReport, resultText, nextStallAction, closesSurfacesOnShutdown, paneRecordFile, writePaneRecord, dropPaneRecord, orphanCandidate, trailPointsToForeignPane, sweepPaneRecords, isShellCmd, ORPHAN_GRACE_MS } = ext;
+const { buildLaunchScript, classifyPhase, waitForShellReady, renderDoctorReport, resultText, nextStallAction, closesSurfacesOnShutdown, paneRecordFile, writePaneRecord, dropPaneRecord, orphanCandidate, trailPointsToForeignPane, sweepPaneRecords, isShellCmd, ORPHAN_GRACE_MS, SWEEP_MAX_CLOSES } = ext;
 
 const results = [];
 async function check(name, fn) {
@@ -592,7 +592,10 @@ await check("sweep: закрывает ровно сироту, битый сл�
 	old("gone-a3.pane", "%9");    // панели нет в снимке
 	const panes = new Map([["%1", { dead: false, cmd: "zsh", createdSec: 1 }], ["%2", { dead: false, cmd: "node", createdSec: 1 }]]);
 	const calls = [];
-	const closed = sweepPaneRecords(dir, panes, Date.now(), 120_000, "", isShellCmd, (id) => calls.push(id));
+	const closed = sweepPaneRecords(dir, panes, Date.now(), 120_000, "", isShellCmd, (id, _f, ageMs) => {
+		calls.push(id);
+		assert(typeof ageMs === "number" && ageMs > 0, "возраст доехал до проводки");
+	});
 	assert(closed.length === 1 && closed[0] === "%1" && calls.join() === "%1", `закрыта ровно %1, а не ${JSON.stringify(closed)}`);
 	assert(!existsSync(join(dir, "repro-a1.pane")), "след закрытого снят");
 	assert(existsSync(join(dir, "live-a2.pane")), "след живого остался");
@@ -626,6 +629,26 @@ await check("sweep: след на свежую панель (переиспол�
 	const closed = sweepPaneRecords(dir, panes, Date.now(), 120_000, "", isShellCmd, (id) => calls.push(id));
 	assert(closed.length === 0 && calls.length === 0, `закрытий не было, а то ${JSON.stringify(calls)}`);
 	assert(!existsSync(p), "чужой след никогда не станет нашим — снят");
+	rmSync(dir, { recursive: true, force: true });
+});
+
+await check("sweep: квота закрытий за свип", () => {
+	const dir = mkdtempSync(join(tmpdir(), "sub-sweep-quota-"));
+	const panes = new Map();
+	for (let i = 1; i <= 7; i++) {
+		const f = join(dir, `job-a${i}.pane`);
+		writeFileSync(f, `%${i}\n`);
+		utimesSync(f, new Date(0), new Date(0));
+		panes.set(`%${i}`, { dead: false, cmd: "zsh", createdSec: 1, watched: false });
+	}
+	// та же квота, что в проводке: close бросает на исчерпании — на второй круг не заходим
+	let quota = SWEEP_MAX_CLOSES;
+	const closed = sweepPaneRecords(dir, panes, Date.now(), 120_000, "", isShellCmd, () => {
+		if (quota-- <= 0) throw new Error("квота свипа исчерпана");
+	});
+	assert(closed.length === SWEEP_MAX_CLOSES, `закрыто ${closed.length}, ожидалось ${SWEEP_MAX_CLOSES}`);
+	const left = readdirSync(dir).filter((f) => f.endsWith(".pane"));
+	assert(left.length === 7 - SWEEP_MAX_CLOSES, `остаток следов ${left.length}, а не ${7 - SWEEP_MAX_CLOSES}`);
 	rmSync(dir, { recursive: true, force: true });
 });
 
