@@ -395,6 +395,7 @@ await check("launch script: базовая структура и цитиров�
 	assert(lines[2].startsWith("cd '"), "cd с кавычками: " + lines[2]);
 	const envLine = lines[3];
 	assert(envLine.includes("PI_SUBAGENTS_CHILD_ID=id123456"), "child id env");
+	assert(envLine.includes("PI_CMDER_ROLE=agent"), "панель подагента не претендует на роль conductor'а");
 	assert(envLine.includes("PI_SUBAGENTS_AUTO_EXIT=1"), "auto-exit env");
 	const piLine = envLine.slice(envLine.indexOf("pi "));
 	assert(piLine.includes(`--session /sessions/--proj--/f.jsonl`), "--session");

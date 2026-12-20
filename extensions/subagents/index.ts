@@ -636,11 +636,13 @@ export function buildLaunchScript(opts: {
 	if (prompt) parts.push(prompt);
 
 	const quoted = parts.map((p) => (p.includes(" ") ? quote(p) : p)).join(" ");
+	// PI_CMDER_ROLE=agent — дочерняя панель не должна претендовать на роль conductor'а проекта (лок .pi/pipeline/conductor.lock в pi-commander).
 	const envPrefix = [
 		`PI_SUBAGENTS_CHILD_ID=${r.id}`,
 		`PI_SUBAGENTS_ACTIVITY_FILE=${quote(r.activityFile)}`,
 		`PI_SUBAGENTS_SESSION_FILE=${quote(r.sessionFile)}`,
 		`PI_SUBAGENTS_AUTO_EXIT=${autoExit ? "1" : "0"}`,
+		"PI_CMDER_ROLE=agent",
 		...(spawning ? ["PI_SUBAGENTS_SPAWNING=1"] : []),
 	].join(" ");
 
