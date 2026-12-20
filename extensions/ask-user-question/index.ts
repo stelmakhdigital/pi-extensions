@@ -1,6 +1,6 @@
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { Editor, Key, Text, matchesKey, truncateToWidth, wrapTextWithAnsi } from "@earendil-works/pi-tui";
-import { Type } from "typebox";
+import { Type, type Static } from "typebox";
 import { createEditorTheme } from "../editor-theme.ts";
 import { termRows, windowBySizes } from "../scroll-window.ts";
 
@@ -83,6 +83,47 @@ const AskUserQuestionParams = Type.Object({
 		}),
 	),
 });
+
+/**
+ * Починка options от дрейфа генерации (квантованные модели на длинных вложенных
+ * аргументах): весь массив приходит JSON-строкой, элементы — псевдо-фрагментами
+ * «label: X». Вызывается до валидации схемы; честно не чиним то, что не похоже
+ * на массив/фрагмент, — пусть падает штатная ошибка.
+ */
+function repairOptions(value: unknown): unknown {
+	if (typeof value === "string") {
+		const t = value.trim();
+		if (!t.startsWith("[")) return value;
+		try {
+			return repairOptions(JSON.parse(t));
+		} catch {
+			return value;
+		}
+	}
+	if (!Array.isArray(value)) return value;
+	return value.map((item) => {
+		if (item && typeof item === "object") return item;
+		if (typeof item !== "string") return item;
+		const s = item.trim();
+		if (s.startsWith("{")) {
+			try {
+				const p = JSON.parse(s);
+				if (p && typeof p === "object") return p;
+			} catch {
+				/* ниже — фрагмент */
+			}
+		}
+		const m = s.match(/^label:\s*(.+?)(?:,\s*description:\s*(.+?))?$/s);
+		if (m) {
+			const label = m[1].replace(/^["']|["'],?$/g, "").trim();
+			if (label) {
+				const description = m[2]?.replace(/^["']|["']$/g, "").trim();
+				return description ? { label, description } : { label };
+			}
+		}
+		return { label: s };
+	});
+}
 
 function normalizeOptions(options: Array<{ label: string; value?: string; description?: string }> | undefined): AskOption[] {
 	return (options || [])
@@ -660,6 +701,13 @@ export default function askUserQuestion(pi: ExtensionAPI) {
 			"Используй этот инструмент, когда существует несколько валидных путей реализации и предпочтительный путь зависит от выбора пользователя.",
 		],
 		parameters: AskUserQuestionParams,
+		prepareArguments(args) {
+			const a = { ...(args ?? {}) } as Record<string, unknown>;
+			if (typeof a.options === "string" || (Array.isArray(a.options) && a.options.some((o) => typeof o === "string"))) {
+				a.options = repairOptions(a.options);
+			}
+			return a as Static<typeof AskUserQuestionParams>;
+		},
 
 		async execute(_toolCallId, params, signal, _onUpdate, ctx) {
 			const options = normalizeOptions(params.options);

@@ -198,5 +198,34 @@ await check("мультивыбор в коротком окне: «Отправ
 	ctx.close();
 });
 
+// prepareArguments: квантованная модель шлёт options строкой/фрагментами — чиним до валидации
+await check("prepareArguments: options-JSON-строка починен в массив", () => {
+	const out = pi.tool.prepareArguments({ question: "Q", options: '[{"label":"A"},{"description":"о","label":"B"}]' });
+	if (!Array.isArray(out.options) || out.options.length !== 2) throw new Error("options: " + JSON.stringify(out.options));
+	if (out.options[0].label !== "A" || out.options[1].label !== "B" || out.options[1].description !== "о") throw new Error("элементы: " + JSON.stringify(out.options));
+	if (out.question !== "Q") throw new Error("question потерян");
+});
+await check("prepareArguments: фрагменты «label: X» починены в объекты", () => {
+	const out = pi.tool.prepareArguments({ question: "Q", options: ["label: Нет, оставить по спеку (рекомендуется)", "label: Да, датировать"] });
+	if (out.options.some((o) => typeof o !== "object" || !o.label)) throw new Error("фрагменты: " + JSON.stringify(out.options));
+	if (out.options[0].label !== "Нет, оставить по спеку (рекомендуется)") throw new Error("label: " + out.options[0].label);
+});
+await check("prepareArguments: элемент — JSON-объект в строке", () => {
+	const out = pi.tool.prepareArguments({ question: "Q", options: ['{"label": "A"}', "B вариант"] });
+	if (out.options[0].label !== "A" || out.options[1].label !== "B вариант") throw new Error(JSON.stringify(out.options));
+});
+await check("prepareArguments: валидный вход не тронут", () => {
+	const inp = { question: "Q", options: [{ label: "A" }, { label: "B", description: "d" }] };
+	const out = pi.tool.prepareArguments(inp);
+	if (JSON.stringify(out.options) !== JSON.stringify(inp.options)) throw new Error(JSON.stringify(out.options));
+});
+await check("prepareArguments: мусор-строка не выдумывается, без options не падает", () => {
+	const bad = pi.tool.prepareArguments({ question: "Q", options: "не json и не массив" });
+	if (bad.options !== "не json и не массив") throw new Error("честный провал expected: " + JSON.stringify(bad.options));
+	const no = pi.tool.prepareArguments({ question: "Q" });
+	if (!no || no.question !== "Q") throw new Error("без options сломался");
+	pi.tool.prepareArguments(undefined);
+});
+
 console.log(results.join("\n"));
 if (results.some((r) => r.startsWith("FAIL"))) process.exit(1);
