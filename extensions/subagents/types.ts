@@ -30,6 +30,16 @@ export interface MuxBackend {
 	close(surface: SurfaceRef): Promise<void>;
 	/** One batched probe for all surfaces (single multiplexer call). */
 	batchStatus(surfaces: SurfaceRef[]): Promise<Map<string, boolean>>;
+	/** Один вызов list-panes -a: состояние всех панелей сервера (для уборщика сирот). */
+	listPanes(): Promise<Map<string, PaneInfo>>;
+}
+
+/** Снимок панели для уборщика: мертва ли, что в ней крутится, когда создана (unix-секунды).
+ *  createdSec нужен потому, что pane id после рестарта сервера переиспользуются с %0. */
+export interface PaneInfo {
+	dead: boolean;
+	cmd: string;
+	createdSec: number;
 }
 
 export type SubagentPhase = "starting" | "active" | "waiting" | "stalled";

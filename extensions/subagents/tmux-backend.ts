@@ -6,7 +6,7 @@
  * a real server.
  */
 import { execFileSync } from "node:child_process";
-import { MuxBackend } from "./types.ts";
+import { MuxBackend, PaneInfo } from "./types.ts";
 
 export type TmuxRunner = (args: string[]) => string;
 
@@ -105,6 +105,24 @@ export function createTmuxBackend(options: TmuxBackendOptions = {}): MuxBackend 
 			} catch {
 				return "";
 			}
+		},
+
+		// Один вызов на весь свип: capture-pane сюда не входит (он дорог и нужен только
+		// в момент закрытия). tmux недоступен или панелей нет — пустая карта, уборщик молчит.
+		async listPanes() {
+			const out = new Map<string, PaneInfo>();
+			let raw = "";
+			try {
+				raw = tmux("list-panes", "-a", "-F", "#{pane_id}|#{pane_dead}|#{pane_current_command}|#{pane_created}");
+			} catch {
+				return out;
+			}
+			for (const line of raw.split("\n")) {
+				const [id, dead, cmd = "", created = ""] = line.split("|");
+				if (!id.startsWith("%")) continue;
+				out.set(id, { dead: dead === "1", cmd, createdSec: Number(created) || 0 });
+			}
+			return out;
 		},
 
 		async close(surface) {

@@ -15,7 +15,7 @@
  * are impossible by construction.
  */
 import { execFile, spawn as spawnProcess } from "node:child_process";
-import { existsSync, mkdirSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, readFileSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { join } from "node:path";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
@@ -26,6 +26,7 @@ import {
 	ActivitySnapshot,
 	ExitSidecar,
 	MuxBackend,
+	PaneInfo,
 	ResultStatus,
 	RunningSubagent,
 	SessionMode,
@@ -469,9 +470,116 @@ export function dropPaneRecord(r: { activityFile: string }): void {
 	} catch {}
 }
 
+// ── уборщик панелей-сирот ──
+
+/** Панель закрываем, только если следа старше этого срока: меньше — это легитимный старт. */
+export const ORPHAN_GRACE_MS = 120_000;
+
+/** Значения pane_current_command, когда в панели снова оболочка (login-форма с дефисом обязательна). */
+export const SHELL_COMMANDS: Set<string> = new Set(["zsh", "bash", "sh", "fish", "dash", "login"]);
+
+/** Оболочка ли это: список плюс login-форма (`tmux` показывает её как argv[0] с дефисом). */
+export const isShellCmd = (cmd: string): boolean => SHELL_COMMANDS.has(cmd) || cmd.startsWith("-");
+
+/**
+ * Кандидат на закрытие: панель мертва ИЛИ в ней снова оболочка, следу старше grace,
+ * это не наша панель, и панель НЕ моложе следа. Последнее — защита от переиспользования
+ * pane id: после рестарта tmux-сервера адреса идут с %0, и под нашим следом может сидеть
+ * свежая чужая оболочка. Всё, что не оболочка и не мертво (vim, node), живым считаем
+ * консервативно — чужое не убиваем.
+ */
+export function orphanCandidate(o: {
+	paneId: string;
+	nowMs: number;
+	ageMs: number;
+	graceMs: number;
+	selfPane: string;
+	panes: Map<string, PaneInfo>;
+	isShell: (cmd: string) => boolean;
+}): boolean {
+	if (o.paneId === o.selfPane) return false;
+	const p = o.panes.get(o.paneId);
+	if (!p) return false; // панели уже нет — молча уберём след
+	if (o.ageMs < o.graceMs) return false; // стартующий ребёнок
+	const markSec = Math.floor((o.nowMs - o.ageMs) / 1000) + 2; // допуск округления tmux до секунды
+	if (p.createdSec > markSec) return false; // панель новее следа => не наша
+	return p.dead || o.isShell(p.cmd);
+}
+
+/**
+ * Один свип по следам в dir: побитый след не трогаем вообще, след пропавшей панели
+ * убираем молча, кандидата отдаём close (проводка сама делает capture-pane, notify и
+ * kill-pane) и только тогда снимаем след. Возвращает закрытые pane id.
+ */
+export function sweepPaneRecords(
+	dir: string,
+	panes: Map<string, PaneInfo>,
+	nowMs: number,
+	graceMs: number,
+	selfPane: string,
+	isShell: (cmd: string) => boolean,
+	close: (paneId: string, trailFile: string) => void,
+): string[] {
+	const closed: string[] = [];
+	let files: string[] = [];
+	try {
+		files = readdirSync(dir).filter((f) => f.endsWith(".pane"));
+	} catch {
+		return closed;
+	}
+	for (const f of files) {
+		const file = join(dir, f);
+		let paneId = "";
+		let ageMs = 0;
+		try {
+			paneId = readFileSync(file, "utf8").trim();
+			if (!/^%\d+$/.test(paneId)) continue; // побитый след: ни панели, ни файла не касаемся
+			ageMs = nowMs - statSync(file).mtimeMs;
+		} catch {
+			continue;
+		}
+		if (!panes.has(paneId)) {
+			try { unlinkSync(file); } catch {} // панели нет в tmux — след долой, шума нет
+			continue;
+		}
+		if (!orphanCandidate({ paneId, nowMs, ageMs, graceMs, selfPane, panes, isShell })) continue;
+		try { close(paneId, f); } catch { continue; } // close упал — след остаётся, попробуем в следующий свип
+		try { unlinkSync(file); } catch {}
+		closed.push(paneId);
+	}
+	return closed;
+}
+
+/**
+ * Уборка НАШИХ осиротевших панелей: след → один снимок панелей → кандидата закрыть,
+ * хвост экрана в уведомление. Чужие панели (не из нашего каталога следов) не трогаем никогда.
+ */
+async function sweepOrphanPanes(): Promise<void> {
+	const ctx = latestCtx;
+	const dir = artifactDir();
+	if (!ctx || !dir) return;
+	const b = ensureBackend();
+	const panes = await b.listPanes();
+	if (panes.size === 0) return; // tmux не ответил (или панелей нет) — решений не принимаем
+	const self = process.env.TMUX_PANE ?? "";
+	sweepPaneRecords(dir, panes, Date.now(), ORPHAN_GRACE_MS, self, isShellCmd, (paneId, trailFile) => {
+		const who = trailFile.replace(/\.pane$/, "").replace(/-[^-]+$/, "");
+		// capture-pane до kill-pane: бэкенд выполняет tmux-вызов синхронно внутри, поэтому
+		// порядок вызовов здесь и есть порядок действий в tmux (уведомление придёт следом).
+		void b.captureTail({ kind: "pane", target: paneId }, 8).then((tail) => {
+			ctx.ui.notify(`subagents: закрыл панель ${paneId} (${who}): pi вышел · ${tail.trimEnd().split("\n").slice(-3).join(" \u23ce ")}`, "info");
+		});
+		// shortcut: close() глотает ошибки kill-pane, так что «не закрылось» отсюда неотличимо —
+		// след снимается всегда; upgrading: сверять список панелей после close.
+		void b.close({ kind: "pane", target: paneId });
+	});
+}
+
 async function watchTick(): Promise<void> {
 	tickCount += 1;
 	if (tickCount % 30 === 0) refreshConfig();
+	// Раз в 20 тиков убираем сирот: пока есть живые дети, их панели могут умирать молча.
+	if (tickCount % 20 === 0) await sweepOrphanPanes().catch(() => {});
 	const config = configRef;
 	if (!config) return;
 	const live = [...running.values()].filter((r) => !r.finished);
@@ -1012,6 +1120,9 @@ export default function subagentsExtension(pi: ExtensionAPI): void {
 			updateWidget();
 		}
 		void maybeHandoff(ctx); // watch стартует при первом spawn (см. startWatch)
+		// Следы прошлых прогонов убираем сразу при старте сессии: дети могут так и не появиться,
+		// а таймер watchа без детей не крутится (см. watchTick / stopWatch).
+		void sweepOrphanPanes().catch(() => {});
 	});
 
 	pi.on("session_shutdown", (event) => {

@@ -2,7 +2,7 @@
  * Unit tests for the subagents extension.
  * Run: node test/subagents.test.mjs
  */
-import { mkdtempSync, mkdirSync, rmSync, writeFileSync, readFileSync, existsSync, unlinkSync, appendFileSync } from "node:fs";
+import { mkdtempSync, mkdirSync, rmSync, writeFileSync, readFileSync, existsSync, unlinkSync, appendFileSync, utimesSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -15,7 +15,7 @@ const session = jiti("../extensions/subagents/session.ts");
 const { createTmuxBackend } = jiti("../extensions/subagents/tmux-backend.ts");
 const ext = jiti("../extensions/subagents/index.ts");
 const child = jiti("../extensions/subagents/child.ts");
-const { buildLaunchScript, classifyPhase, waitForShellReady, renderDoctorReport, resultText, nextStallAction, closesSurfacesOnShutdown, paneRecordFile, writePaneRecord, dropPaneRecord } = ext;
+const { buildLaunchScript, classifyPhase, waitForShellReady, renderDoctorReport, resultText, nextStallAction, closesSurfacesOnShutdown, paneRecordFile, writePaneRecord, dropPaneRecord, orphanCandidate, sweepPaneRecords, isShellCmd, ORPHAN_GRACE_MS } = ext;
 
 const results = [];
 async function check(name, fn) {
@@ -548,6 +548,76 @@ await check("pane record путь и цикл", () => {
 	dropPaneRecord(r);
 	dropPaneRecord(r);
 	assert(!existsSync(join(dir, "repro-a1.pane")), "удалено");
+});
+
+// ── уборщик панелей-сирот ──
+
+// now-age = 1000 => метка написана при t=1000 с, допуск tmux даёт markSec = 1002
+const CAND = (pane, over = {}) => orphanCandidate({
+	paneId: "%1", nowMs: 1_300_000, ageMs: 300_000, graceMs: 120_000, selfPane: "%0",
+	panes: new Map([["%1", { dead: false, cmd: "zsh", createdSec: 900, ...pane }]]),
+	isShell: isShellCmd,
+	...over,
+});
+
+await check("orphan: оболочка вместо pi — кандидат", () => {
+	assert(CAND({}), "оболочка старше grace");
+	assert(CAND({ dead: true }), "pane_dead");
+	assert(CAND({ cmd: "-zsh" }), "login-оболочка");
+});
+
+await check("orphan: живая панель, своя панель, старт — не кандидаты", () => {
+	assert(!CAND({ cmd: "node" }), "живой pi не трогаем");
+	assert(!CAND({ cmd: "vim" }), "неизвестный процесс считаем живым");
+	assert(!CAND({ cmd: "zsh", createdSec: 1200 }), "панель НОВЕЕ следа — переиспользованный id, не наша");
+	assert(CAND({ cmd: "zsh", createdSec: 1001 }), "панель на секунду старше метки — всё ещё наша (допуск tmux); без него уборщик резал бы своих");
+	assert(!orphanCandidate({ paneId: "%0", nowMs: 1_300_000, ageMs: 300_000, graceMs: 120_000, selfPane: "%0", panes: new Map([["%0", { dead: false, cmd: "zsh", createdSec: 1 }]]), isShell: isShellCmd }), "свою панель не трогаем");
+	assert(!orphanCandidate({ paneId: "%1", nowMs: 1_300_000, ageMs: 5_000, graceMs: ORPHAN_GRACE_MS, selfPane: "%0", panes: new Map([["%1", { dead: false, cmd: "zsh", createdSec: 1 }]]), isShell: isShellCmd }), "моложе grace — старт");
+	assert(!orphanCandidate({ paneId: "%7", nowMs: 1_300_000, ageMs: 300_000, graceMs: 120_000, selfPane: "%0", panes: new Map([["%1", { dead: false, cmd: "zsh", createdSec: 1 }]]), isShell: isShellCmd }), "панели нет в снимке");
+});
+
+await check("sweep: закрывает ровно сироту, битый след и след пропавшей панели", () => {
+	const dir = mkdtempSync(join(tmpdir(), "sub-sweep-"));
+	const old = (name, pane) => { const p = join(dir, name); writeFileSync(p, `${pane}\n`); utimesSync(p, new Date(0), new Date(0)); };
+	old("repro-a1.pane", "%1");   // оболочка, след из 1970 => кандидат
+	old("live-a2.pane", "%2");    // живой pi
+	old("broken.pane", "не-pane"); // побитый след
+	old("gone-a3.pane", "%9");    // панели нет в снимке
+	const panes = new Map([["%1", { dead: false, cmd: "zsh", createdSec: 1 }], ["%2", { dead: false, cmd: "node", createdSec: 1 }]]);
+	const calls = [];
+	const closed = sweepPaneRecords(dir, panes, Date.now(), 120_000, "", isShellCmd, (id) => calls.push(id));
+	assert(closed.length === 1 && closed[0] === "%1" && calls.join() === "%1", `закрыта ровно %1, а не ${JSON.stringify(closed)}`);
+	assert(!existsSync(join(dir, "repro-a1.pane")), "след закрытого снят");
+	assert(existsSync(join(dir, "live-a2.pane")), "след живого остался");
+	assert(existsSync(join(dir, "broken.pane")), "битый след не трогаем");
+	assert(!existsSync(join(dir, "gone-a3.pane")), "след пропавшей панели убран молча");
+	rmSync(dir, { recursive: true, force: true });
+});
+
+await check("sweep: close бросил — след остаётся", () => {
+	const dir = mkdtempSync(join(tmpdir(), "sub-sweep-fail-"));
+	const p = join(dir, "repro-a1.pane");
+	writeFileSync(p, "%1\n");
+	utimesSync(p, new Date(0), new Date(0));
+	const panes = new Map([["%1", { dead: true, cmd: "zsh", createdSec: 1 }]]);
+	const closed = sweepPaneRecords(dir, panes, Date.now(), 120_000, "", isShellCmd, () => { throw new Error("kill-pane упал"); });
+	assert(closed.length === 0, "ничего не закрыто");
+	assert(existsSync(p), "след остался — попробуем в следующий свип");
+	rmSync(dir, { recursive: true, force: true });
+});
+
+await check("tmux: listPanes — один вызов и разбор снимка", async () => {
+	const calls = [];
+	const backend = createTmuxBackend({
+		runner: (args) => { calls.push(args); return "%1|0|zsh|100\n%2|1|node|200\n"; },
+		env: { TMUX_PANE: "%0" },
+	});
+	const panes = await backend.listPanes();
+	assert(calls.length === 1 && calls[0][0] === "list-panes" && calls[0].includes("-a"), `один list-panes -a, а не ${JSON.stringify(calls)}`);
+	assert(panes.get("%1").cmd === "zsh" && panes.get("%1").dead === false && panes.get("%1").createdSec === 100, "%1 разобрана");
+	assert(panes.get("%2").dead === true && panes.get("%2").createdSec === 200, "%2 мертва");
+	const empty = await createTmuxBackend({ runner: () => { throw new Error("нет tmux"); }, env: {} }).listPanes();
+	assert(empty.size === 0, "tmux недоступен — пустая карта");
 });
 
 // ── v2: readChildUsage (инкрементальный сбор токенов/стоимости) ──
