@@ -632,6 +632,20 @@ await check("sweep: след на свежую панель (переиспол�
 	rmSync(dir, { recursive: true, force: true });
 });
 
+await check("sweep: след из будущего (разъехались часы) и пустой след — панель не трогаем", () => {
+	const dir = mkdtempSync(join(tmpdir(), "sub-sweep-skew-"));
+	const future = join(dir, "future-a.pane");
+	writeFileSync(future, "%1\n");
+	const t = new Date(Date.now() + 600_000);
+	utimesSync(future, t, t); // mtime в будущем: ageMs отрицательный
+	writeFileSync(join(dir, "empty-a.pane"), "\n"); // оборванная запись: id нет
+	const panes = new Map([["%1", { dead: false, cmd: "zsh", createdSec: Math.floor(Date.now() / 1000), watched: false }]]);
+	const closed = sweepPaneRecords(dir, panes, Date.now(), 120_000, "", isShellCmd, () => { throw new Error("закрытия быть не должно"); });
+	assert(closed.length === 0, "отрицательный возраст — не кандидат (иначе рестарт часов резал бы своих)");
+	assert(existsSync(future) && existsSync(join(dir, "empty-a.pane")), "оба следа целы");
+	rmSync(dir, { recursive: true, force: true });
+});
+
 await check("sweep: квота закрытий за свип", () => {
 	const dir = mkdtempSync(join(tmpdir(), "sub-sweep-quota-"));
 	const panes = new Map();
@@ -655,7 +669,7 @@ await check("sweep: квота закрытий за свип", () => {
 await check("tmux: listPanes — один вызов и разбор снимка", async () => {
 	const calls = [];
 	const backend = createTmuxBackend({
-		runner: (args) => { calls.push(args); return "%1|0|zsh|100|0|1|1\n%2|1|node|200|1|1|1\n%3|0|zsh||1|1|1\n"; },
+		runner: (args) => { calls.push(args); return "%1|0|zsh|100|0|1|1|100\n%2|1|node|200|1|1|1|150\n%3|0|zsh||1|1|1\n%4|0|zsh||1|0|0|1790000000\n"; },
 		env: { TMUX_PANE: "%0" },
 	});
 	const panes = await backend.listPanes();
@@ -664,7 +678,10 @@ await check("tmux: listPanes — один вызов и разбор снимк�
 	assert(panes.get("%1").watched === false, "%1: клиент не прикреплён — не watched");
 	assert(panes.get("%2").dead === true && panes.get("%2").createdSec === 200, "%2 мертва");
 	assert(panes.get("%2").watched === true, "%2: прикреплён + активное окно + активная панель");
-	assert(!panes.has("%3"), "пустой pane_created — панель не верифицируема, в снимок не попала");
+	assert(!panes.has("%3"), "пустой pane_created И пустой session_created — панель не верифицируема, в снимок не попала");
+	// tmux 3.7: pane_created убрали (пусто у всех), возраст берётся из session_created
+	assert(panes.get("%4")?.createdSec === 1790000000 && panes.get("%4")?.watched === false, "%4: tmux 3.7 — якорь session_created, панель не под взглядом");
+	assert(calls[0].join(" ").includes("session_created"), "формат снимка запрашивает session_created");
 	const empty = await createTmuxBackend({ runner: () => { throw new Error("нет tmux"); }, env: {} }).listPanes();
 	assert(empty.size === 0, "tmux недоступен — пустая карта");
 });

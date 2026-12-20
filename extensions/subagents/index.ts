@@ -486,7 +486,9 @@ export const SHELL_COMMANDS: Set<string> = new Set(["zsh", "bash", "sh", "fish",
 export const isShellCmd = (cmd: string): boolean => SHELL_COMMANDS.has(cmd) || cmd.startsWith("-");
 
 /** След указывает на панель, созданную СВЕЖЕЕ метки => pane id переиспользован (сервер tmux
- *  перезапустили). Такую панель не трогаем, а след больше никогда не станет нашим — его снимаем. */
+ *  перезапустили). Такую панель не трогаем, а след больше никогда не станет нашим — его снимаем.
+ *  Якорь в панели — createdSec: точное время панели (tmux ≤ 3.6) или время её сессии
+ *  (tmux 3.7+, где pane_created убран) — в обоих случаях оно не позже самой панели. */
 export function trailPointsToForeignPane(p: PaneInfo, nowMs: number, ageMs: number): boolean {
 	return p.createdSec > Math.floor((nowMs - ageMs) / 1000) + 2; // допуск округления tmux до секунды
 }

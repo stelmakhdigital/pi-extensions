@@ -117,17 +117,21 @@ export function createTmuxBackend(options: TmuxBackendOptions = {}): MuxBackend 
 					"list-panes",
 					"-a",
 					"-F",
-					"#{pane_id}|#{pane_dead}|#{pane_current_command}|#{pane_created}|#{session_attached}|#{window_active}|#{pane_active}",
+					"#{pane_id}|#{pane_dead}|#{pane_current_command}|#{pane_created}|#{session_attached}|#{window_active}|#{pane_active}|#{session_created}",
 				);
 			} catch {
 				return out;
 			}
 			for (const line of raw.split("\n")) {
-				const [id, dead, cmd = "", created = "", attached = "", winActive = "", paneActive = ""] = line.split("|");
-				const createdSec = Number(created);
-				// Возраст — условие безопасности. tmux не дал его (пусто/не число/ноль) => панель
-				// не верифицируема: не добавляем её в снимок, уборщик по такому id решений не принимает.
-				if (!id?.startsWith("%") || created === "" || !Number.isFinite(createdSec) || createdSec <= 0) continue;
+				const [id, dead, cmd = "", created = "", attached = "", winActive = "", paneActive = "", sessCreated = ""] = line.split("|");
+				// Якорь возраста: pane_created НЕТ в tmux 3.7 (пустая строка у всех панелей, в списке
+				// форматов man его тоже нет), тогда берём session_created — он не позже самой
+				// панели и по-прежнему ловит переиспользование id после рестарта сервера.
+				const createdSec = Number(created !== "" ? created : sessCreated);
+				// Возраст — условие безопасности. tmux не дал его (оба пусты/не число/ноль) =>
+				// панель не верифицируема: не добавляем её в снимок, уборщик по такому id
+				// решений не принимает (пустой снимок = свип молчит).
+				if (!id?.startsWith("%") || !Number.isFinite(createdSec) || createdSec <= 0) continue;
 				out.set(id, {
 					dead: dead === "1",
 					cmd,
