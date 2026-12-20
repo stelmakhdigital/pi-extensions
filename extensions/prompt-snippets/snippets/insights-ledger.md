@@ -1,5 +1,5 @@
 ---
-name: Журнал проверок
+name: Session-insights — журнал проверок
 description: Проверить ledger вмешательств: просроченные check, новые правки — с scope и буквальным check-паттерном
 placement: append
 order: 72
