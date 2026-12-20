@@ -31,6 +31,8 @@ interface Snippet {
 	order: number;
 	/** Имя взаимоисключающей группы; пустая/whitespace — не группа. */
 	group?: string;
+	/** true — остаётся включённым после отправки (режим на сессию, а не на сообщение). */
+	sticky?: boolean;
 	body: string;
 }
 
@@ -65,6 +67,7 @@ export function parseSnippet(filename: string, raw: string): Snippet | null {
 		placement: meta.placement === "prepend" ? "prepend" : "append",
 		order: Number.isFinite(parsedOrder) ? parsedOrder : 9999,
 		group: (meta.group ?? "").trim() || undefined,
+		sticky: (meta.sticky ?? "").trim().toLowerCase() === "true" || undefined,
 		body,
 	};
 }
@@ -95,6 +98,11 @@ export function loadSnippets(dir: string = snippetsDir): { snippets: Snippet[]; 
 		],
 		skipped,
 	};
+}
+
+/** После отправки активными остаются только sticky-сниппеты. */
+export function remainingEnabled(active: Snippet[]): Set<string> {
+	return new Set(active.filter((s) => s.sticky).map((s) => s.id));
 }
 
 /**
@@ -200,7 +208,7 @@ export default function (pi: ExtensionAPI) {
 			const buildPreviewRows = (snippet: Snippet, width: number): string[] => {
 				const rows: string[] = [];
 				rows.push(truncateToWidth(theme.bold(snippet.name), width));
-				rows.push(truncateToWidth(theme.fg("dim", `${snippet.placement} · order ${snippet.order} · ${snippet.id}`), width));
+				rows.push(truncateToWidth(theme.fg("dim", `${snippet.placement} · order ${snippet.order}${snippet.sticky ? " · sticky" : ""} · ${snippet.id}`), width));
 				rows.push(theme.fg("dim", "─".repeat(Math.min(width, 40))));
 				for (const line of snippet.body.split("\n")) {
 					for (const wrapped of wrapTextWithAnsi(line, width)) {
@@ -346,7 +354,7 @@ export default function (pi: ExtensionAPI) {
 
 		reloadSnippets();
 		const active = snippets.filter((s) => enabled.has(s.id));
-		enabled = new Set();
+		enabled = remainingEnabled(active);
 		updateWidget(ctx);
 
 		if (active.length === 0) return; // все включённые сниппеты исчезли с диска

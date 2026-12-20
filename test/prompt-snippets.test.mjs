@@ -9,7 +9,7 @@ import { fileURLToPath } from "node:url";
 import { createJiti } from "jiti";
 
 const jiti = createJiti(fileURLToPath(import.meta.url));
-const { parseSnippet, loadSnippets, applyToggle } = jiti("../extensions/prompt-snippets/index.ts");
+const { parseSnippet, loadSnippets, applyToggle, remainingEnabled } = jiti("../extensions/prompt-snippets/index.ts");
 
 const results = [];
 async function check(name, fn) {
@@ -95,6 +95,18 @@ await check("applyToggle: пустая group не является группо�
 	const w = new Set([e2.id]);
 	applyToggle(w, e1, [e1, e2]);
 	eq([...w].sort(), ["e1.md", "e2.md"], "оба должны остаться");
+});
+
+await check("parseSnippet: sticky парсится только из true", () => {
+	assert(parseSnippet("a.md", "---\nname: A\nsticky: true\n---\nТело.").sticky === true, "sticky: true");
+	assert(parseSnippet("a.md", "---\nname: A\n---\nТело.").sticky === undefined, "без sticky");
+	assert(parseSnippet("a.md", "---\nname: A\nsticky: false\n---\nТело.").sticky !== true, "sticky: false");
+});
+await check("remainingEnabled: после отправки живут только sticky", () => {
+	const mk = (id, sticky) => ({ id, name: id, description: "", placement: "append", order: 1, body: "x", sticky });
+	const active = [mk("keep.md", true), mk("once.md"), mk("r.md", true)];
+	eq([...remainingEnabled(active)].sort(), ["keep.md", "r.md"], "sticky- ids");
+	eq([...remainingEnabled([])].length, 0, "пусто");
 });
 
 // --- данные реального каталога: взаимоисключающие пары ---
