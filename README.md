@@ -167,7 +167,7 @@ pi update --extensions   # обновить пакеты (подтянет ак�
 
 Привязка к ветке = «latest»: в пакет попадают все свежие коммиты.
 Если нужна закреплённая версия — ставь тег или хеш коммита:
-`pi install git:github.com/stelmakhdigital/pi-extensions@v0.3.0`.
+`pi install git:github.com/stelmakhdigital/pi-extensions@v0.4.1`.
 Обновление фиксированного тега `pi update` не поднимает (fetch идёт `--no-tags`) —
 нужен повторный `pi install ...@<новый тег>`.
 
@@ -346,9 +346,8 @@ tmux (`tmux new -A -s pi 'pi'`); вне tmux при старте предлож�
 # symlink (копирует при желании — то же самое)
 mkdir -p ~/.pi/agent/skills
 git clone --depth 1 https://github.com/stelmakhdigital/pi-extensions /tmp/pi-ext
-ln -sfn /tmp/pi-ext/skills/session-insights ~/.pi/agent/skills/session-insights
-for s in ui-design ui-review polish-loop; do
-  ln -sfn "/tmp/pi-ext/skills/$s" ~/.pi/agent/skills/"$s"
+for s in /tmp/pi-ext/skills/*/; do          # все скиллы пакета, список не устаревает
+  ln -sfn "${s%/}" ~/.pi/agent/skills/"$(basename "$s")"
 done
 ```
 
@@ -444,7 +443,7 @@ Digest разделяет повторяющиеся строки промпто
 `hurt`, `no observed effect`, `confounded`, `reverted`) выставляется после замера
 частоты pattern'а до и после даты принятия: `ledger.py check --apply`.
 
-Тесты скритов: `node test/session-insights.test.mjs` (нужен python3; без него — skip).
+Тесты скриптов: `node test/session-insights.test.mjs` (нужен python3; без него — skip).
 
 ### Как пользоваться UI-скиллами
 
@@ -555,6 +554,7 @@ extensions/
   untrusted.ts                # «окно недоверия»: флаг внешнего контента в контексте
   sandbox-state.ts            # мост sandbox -> bash-guard: «будет ли команда изолирована»
   scroll-window.ts            # доступная высота терминала + окно строк для попапов
+  editor-theme.ts             # тема pi-tui Editor для попапов расширений (одна на всех)
   yolo/
     index.ts                  # флаг --yolo, команда /yolo, авто-доверие проекту, бейдж
   prompt-snippets/
@@ -605,6 +605,7 @@ skills/
     SKILL.md                  # поведение фиксируется до правки → аудит и чистка раздельно → контракты не трогаем → зависимости пакетами
   ui-review/
     SKILL.md                  # контекст → машинная проверка → рендер → скорость → находки
+    references/code.md        # код экранов: стейт, эффекты, ключи списков, формы, цикл рендера, гидрация, вес импортов, токен-дисциплина
     references/checklist.md   # семантика/layout/motion/состояния/данные/локализация/поверхности браузера + эвристики Нильсена
     references/aria-patterns.md   # роли, клавиатура и возврат фокуса у самодельных виджетов
     references/perf.md        # замер → где вес → правки по одной → keep-or-revert → CI-гард
@@ -625,6 +626,12 @@ skills/
     templates/ROUNDS.md       # журнал раундов: кадры, баллы, «мешает +1», правка раунда
     scripts/refs.mjs          # снятие референсов пачкой + MANIFEST.md со «берём:» (playwright)
     scripts/side-by-side.mjs  # лист «референс слева, сборка справа», строка на кадр (playwright)
+  debugging/
+    SKILL.md                  # диагностика: нет расследования — нет фикса; фазы, одна гипотеза, три неудачных фикса = стоп
+  skill-authoring/
+    SKILL.md                  # скиллы/сниппеты/правила по TDD: baseline без правила, форма текста по типу провала
+  feature-plan/
+    SKILL.md                  # план как артефакт решений: шаг = одно действие + Expected, Review Focus, исполнение worker'ами
 ```
 
 Скиллы грузятся пакетом через манифест `package.json` → `pi.skills`
