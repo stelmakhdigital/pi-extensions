@@ -583,6 +583,15 @@ await check("orphan: в панель смотрят — не закрываем"
 	assert(!CAND({ dead: true, watched: true }), "мёртвая, но под взглядом — всё равно не трогаем");
 });
 
+await check("orphan: живой ребёнок (bash → pi) под опекой не закрывается", () => {
+	// инцидент 2026-12: запуск через `bash launch.sh` — tmux показывает cmd=bash,
+	// а живой pi — потомок bash; уборщик принимал его за осиротевшую оболочку
+	assert(!CAND({ cmd: "bash" }, { livePanes: new Set(["%1"]) }), "живой ребёнок под опекой — не кандидат");
+	assert(!CAND({ dead: true }, { livePanes: new Set(["%1"]) }), "мёртвого опекаемого ловит watchTick, не уборщик");
+	assert(CAND({ cmd: "bash" }), "тот же bash без опеки — сирота, закрывать как раньше");
+	assert(CAND({ cmd: "bash" }, { livePanes: new Set(["%9"]) }), "в списке опеки другой id — кандидат");
+});
+
 await check("sweep: закрывает ровно сироту, битый след и след пропавшей панели", () => {
 	const dir = mkdtempSync(join(tmpdir(), "sub-sweep-"));
 	const old = (name, pane) => { const p = join(dir, name); writeFileSync(p, `${pane}\n`); utimesSync(p, new Date(0), new Date(0)); };
@@ -614,6 +623,26 @@ await check("sweep: close бросил — след остаётся", () => {
 	assert(closed.length === 0, "ничего не закрыто");
 	assert(existsSync(p), "след остался — попробуем в следующий свип");
 	rmSync(dir, { recursive: true, force: true });
+});
+
+await check("sweep: панель живого ребёнка под опекой — не трогать, без опеки — закрывать", () => {
+	// проводка livePanes до orphanCandidate (инцидент: bash → живой pi, cmd=bash)
+	const mk = () => {
+		const dir = mkdtempSync(join(tmpdir(), "sub-sweep-live-"));
+		const p = join(dir, "repro-a1.pane");
+		writeFileSync(p, "%1\n");
+		utimesSync(p, new Date(0), new Date(0));
+		const panes = new Map([["%1", { dead: false, cmd: "bash", createdSec: 1, watched: false }]]);
+		return { dir, p, panes };
+	};
+	const a = mk();
+	const guarded = sweepPaneRecords(a.dir, a.panes, Date.now(), 120_000, "", isShellCmd, () => {}, new Set(["%1"]));
+	assert(guarded.length === 0 && existsSync(a.p), "под опекой — закрытий ноль, след цел");
+	const b = mk();
+	const closed = sweepPaneRecords(b.dir, b.panes, Date.now(), 120_000, "", isShellCmd, () => {}, new Set());
+	assert(closed.join() === "%1" && !existsSync(b.p), "без опеки — сирота закрыт как раньше");
+	rmSync(a.dir, { recursive: true, force: true });
+	rmSync(b.dir, { recursive: true, force: true });
 });
 
 await check("sweep: след на свежую панель (переиспользованный id) — след снят, закрытий ноль", () => {

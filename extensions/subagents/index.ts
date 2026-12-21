@@ -499,6 +499,10 @@ export function trailPointsToForeignPane(p: PaneInfo, nowMs: number, ageMs: numb
  * переиспользования pane id: после рестарта tmux-сервера адреса идут с %0, и под нашим следом
  * может сидеть свежая чужая оболочка. Всё, что не оболочка и не мертво (vim, node), живым
  * считаем консервативно — чужое не убиваем.
+ * livePanes — панели детей, которых родитель ещё опекает (running, !finished): не закрываем
+ * никогда, каким бы cmd ни был. Ребёнок, запущенный через `bash launch.sh`, при job control
+ * даёт pane_current_command=bash, а живой pi — его потомок: «оболочка» здесь не признак смерти.
+ * Мёртвых опекаемых ловит crash-путь/sentinel в watchTick, уборщик им не нужен.
  */
 export function orphanCandidate(o: {
 	paneId: string;
@@ -508,8 +512,10 @@ export function orphanCandidate(o: {
 	selfPane: string;
 	panes: Map<string, PaneInfo>;
 	isShell: (cmd: string) => boolean;
+	livePanes?: Set<string>;
 }): boolean {
 	if (o.paneId === o.selfPane) return false;
+	if (o.livePanes?.has(o.paneId)) return false; // живой ребёнок — опекаем, не подглядываем по cmd
 	const p = o.panes.get(o.paneId);
 	if (!p) return false; // панели уже нет — молча уберём след
 	if (p.watched) return false; // человек смотрит в панель — не закрываем; уйдёт — закроем в следующий свип
@@ -531,6 +537,7 @@ export function sweepPaneRecords(
 	selfPane: string,
 	isShell: (cmd: string) => boolean,
 	close: (paneId: string, trailFile: string, ageMs: number) => void,
+	livePanes?: Set<string>,
 ): string[] {
 	const closed: string[] = [];
 	let files: string[] = [];
@@ -559,7 +566,7 @@ export function sweepPaneRecords(
 			try { unlinkSync(file); } catch {} // след навсегда чужой — молча снимаем, панели не касаемся
 			continue;
 		}
-		if (!orphanCandidate({ paneId, nowMs, ageMs, graceMs, selfPane, panes, isShell })) continue;
+		if (!orphanCandidate({ paneId, nowMs, ageMs, graceMs, selfPane, panes, isShell, livePanes })) continue;
 		try { close(paneId, f, ageMs); } catch { continue; } // close упал — след остаётся, попробуем в следующий свип
 		try { unlinkSync(file); } catch {}
 		closed.push(paneId);
@@ -586,6 +593,11 @@ async function sweepOrphanPanes(): Promise<void> {
 		const panes = await b.listPanes();
 		if (panes.size === 0) return; // tmux не ответил (или панелей нет) — решений не принимаем
 		const self = process.env.TMUX_PANE ?? "";
+		// Панели живых детей, за которыми следим отсюда: у запуска через bash лидер группы —
+		// bash, и tmux показывает cmd=bash даже когда pi внутри жив. Для уборщика они невидимы.
+		const livePanes = new Set(
+			[...running.values()].filter((r) => !r.finished && r.surface.target).map((r) => r.surface.target),
+		);
 		let quota = SWEEP_MAX_CLOSES;
 		sweepPaneRecords(dir, panes, Date.now(), ORPHAN_GRACE_MS, self, isShellCmd, (paneId, trailFile, ageMs) => {
 			if (quota-- <= 0) throw new Error("квота свипа исчерпана — остаток в следующий свип");
@@ -598,7 +610,7 @@ async function sweepOrphanPanes(): Promise<void> {
 			// shortcut: close() глотает ошибки kill-pane, так что «не закрылось» отсюда неотличимо —
 			// след снимается всегда; upgrading: сверять список панелей после close.
 			void b.close({ kind: "pane", target: paneId });
-		});
+		}, livePanes);
 	} finally {
 		sweepInFlight = false;
 	}
