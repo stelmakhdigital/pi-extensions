@@ -217,7 +217,8 @@ check("ui-design: GATE INTENT, фикстуры, токен-дисциплина
 		"магические числа",
 		"≤ 3",
 		"ненулевое движение",
-		"RTL-текст",
+		// перечень фикстур дедуплицирован в носитель (ui-review checklist); в ui-design остаются ссылки и RTL/CJK-специфика починки
+		"RTL",
 		"CJK",
 		"100+ символов",
 	]) {
@@ -360,8 +361,42 @@ check("скиллы: ссылки на references не битые", () => {
 	}
 });
 
+check("скиллы: межскилловые пути в md резолвятся от корня скилла", () => {
+	// Конвенция: относительный путь ../<скилл>/... в любом md кластера резолвится ОТ КОРНЯ
+	// скилла-владельца файла (так же ходят команды в SKILL.md), а не от каталога самого файла.
+	const walk = (dir) =>
+		readdirSync(dir, { withFileTypes: true }).flatMap((entry) => {
+			const path = join(dir, entry.name);
+			return entry.isDirectory() ? walk(path) : entry.name.endsWith(".md") ? [path] : [];
+		});
+	for (const name of UI_SKILLS) {
+		const root = join(repo, "skills", name);
+		for (const file of walk(root)) {
+			for (const ref of new Set(readFileSync(file, "utf8").match(/(?:\.\.\/)+[\w][\w./-]*/g) || [])) {
+				const clean = ref.replace(/[).,;:]+$/, "");
+				assert(existsSync(join(root, clean)), `${relative(repo, file)}: ${clean} не резолвится от корня скилла ${name}`);
+			}
+		}
+	}
+});
+
 check("a11y.mjs синтаксически пригоден", () => {
 	execFileSync(process.execPath, ["--check", SCRIPT], { encoding: "utf8" });
+});
+
+const browser = await import(`file://${join(repo, "skills", "ui-review", "scripts", "browser.mjs")}`);
+
+check("browser.mjs: findAxe находит axe-core из node_modules репо без опоры на cwd", () => {
+	const axe = join(repo, "node_modules", "axe-core", "axe.min.js");
+	if (!existsSync(axe)) return true; // пакет не поставлен — проверять нечего
+	const cwd0 = process.cwd();
+	process.chdir(mkdtempSync(join(tmpdir(), "ui-axe-"))); // уходим от cwd-кандидата: проверка второго пути
+	try {
+		const found = browser.findAxe(undefined);
+		assert(found === axe, `findAxe: ${found}, ждали ${axe}`);
+	} finally {
+		process.chdir(cwd0);
+	}
 });
 
 // ── CLI-контракт ──
@@ -945,6 +980,34 @@ check("e2e: чистая страница не даёт ложных наход�
 	assert(r.stdout.includes("контраст: проверено"), "расчёт контраста не отработал");
 	assert(!r.stdout.includes("контраст ниже AA"), `ложный контраст:\n${r.stdout}`);
 	assert(!r.stdout.includes("медиа без размеров") && !r.stdout.includes("ссылка без назначения"), `ложные находки:\n${r.stdout}`);
+});
+
+check("e2e: медиа без размеров — img без width/height находится, с width/height — нет", () => {
+	const dot =
+		"data:image/png;base64," +
+		png
+			.encodePng({
+				width: 4,
+				height: 2,
+				data: Buffer.alloc(4 * 2 * 4).map((v, i) => (i % 4 === 3 ? 255 : 200)),
+			})
+			.toString("base64");
+	const page = (imgTag) =>
+		[
+			'<!doctype html><html lang="ru"><head><meta charset="utf-8"><title>медиа</title>',
+			'<meta name="viewport" content="width=device-width, initial-scale=1">',
+			"<style>body{margin:0;background:#fff;color:#111;font-size:16px}</style></head>",
+			`<body><main><h1>Медиа</h1><p>Обычный текст.</p>${imgTag}</main></body></html>`,
+		].join("\n");
+	// CSS-ширина даёт ненулевой бокс, но layout не знает соотношение: это находка.
+	writeFileSync(join(tmp, "media-unsized.html"), page(`<img alt="точка" style="width:120px" src="${dot}">`));
+	writeFileSync(join(tmp, "media-sized.html"), page(`<img alt="точка" width="200" height="100" src="${dot}">`));
+	const unsized = runScript([`file://${join(tmp, "media-unsized.html")}`, "--widths", "375", "--out", join(tmp, "media1"), "--wait", "200"]);
+	if (skipped(unsized)) return true;
+	assert(unsized.stdout.includes("медиа без размеров"), `img без размеров не найден:\n${unsized.stdout}`);
+	const sized = runScript([`file://${join(tmp, "media-sized.html")}`, "--widths", "375", "--out", join(tmp, "media2"), "--wait", "200"]);
+	if (skipped(sized)) return true;
+	assert(!sized.stdout.includes("медиа без размеров"), `img с width/height найден ложно:\n${sized.stdout}`);
 });
 
 check("e2e: уезжающая за край панель без прокрутки не даёт лавины overflow", () => {

@@ -87,6 +87,7 @@
 | `blur()` в анимации | < 20 px |
 | `will-change` на постоянных слоях | 0; только активный слой и снимается |
 | marquee на страницу | ≤ 1 |
+| секций, вошедших `fade-and-slide-up` | 1 сыгранный момент на экран |
 | idle-повтор без команды пользователя | ≥ 5 с; первый повтор ~2.5 с |
 
 Проверка чисел: `lint-ui.mjs` ловит `slow-ui-motion`, `no-ease-in`, `no-scale-zero`, `no-layout-prop-animation`, `no-transition-all`, `no-will-change-all`; `a11y.mjs --reduced-motion` ловит невидимый контент. Не названное число — не проверено.

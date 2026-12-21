@@ -45,7 +45,7 @@ export function findAxe(explicit) {
 	if (explicit !== undefined) return existsSync(explicit) ? explicit : null;
 	const candidates = [
 		join(process.cwd(), "node_modules", "axe-core", "axe.min.js"),
-		join(dirname(fileURLToPath(import.meta.url)), "..", "..", "..", "..", "node_modules", "axe-core", "axe.min.js"),
+		join(dirname(fileURLToPath(import.meta.url)), "..", "..", "..", "node_modules", "axe-core", "axe.min.js"),
 	];
 	return candidates.find((candidate) => existsSync(candidate)) ?? null;
 }

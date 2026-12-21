@@ -2,7 +2,7 @@
  * Смоук-тест текстов сниппетов: триггер+дельта против скиллов, без пересказов.
  * Запуск: node test/prompt-snippets-content.test.mjs
  */
-import { readFileSync } from "node:fs";
+import { readFileSync, readdirSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { createJiti } from "jiti";
 
@@ -93,10 +93,16 @@ check("insights-ledger — триггер без пересказа скилла
 	assert(body.includes("таблица"), "потерян контракт выхода");
 	assert(Buffer.byteLength(body) <= 750, `тело ${Buffer.byteLength(body)} B > 750 B`);
 });
-check("session-insights SKILL.md содержит перенесённые правила", () => {
-	const skill = readFileSync(new URL("../skills/session-insights/SKILL.md", import.meta.url), "utf8");
+check("session-insights бандл скилла содержит перенесённые правила", () => {
+	// Правила живут в скилле; после выноса методологии в references/
+	// ищем по всему бандлу скилла (SKILL.md + references/*).
+	const root = new URL("../skills/session-insights/", import.meta.url);
+	let skill = readFileSync(new URL("SKILL.md", root), "utf8");
+	for (const f of readdirSync(new URL("references/", root))) {
+		skill += "\n" + readFileSync(new URL("references/" + f, root), "utf8");
+	}
 	for (const phrase of ["stopReason", "самозагрязнение", "relative_change"]) {
-		assert(skill.includes(phrase), `в SKILL.md нет правила «${phrase}»`);
+		assert(skill.includes(phrase), `в скилле нет правила «${phrase}»`);
 	}
 });
 

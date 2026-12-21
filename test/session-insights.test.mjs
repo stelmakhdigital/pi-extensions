@@ -479,6 +479,25 @@ await check("ledger: add без проверяемого pattern отклонё�
 	assert((r.stderr + r.stdout).toLowerCase().includes("check"), r.stderr + r.stdout);
 });
 
+await check("ledger: --file задаёт журнал и приоритетен над SESSION_INSIGHTS_LEDGER", () => {
+	const cliLedger = join(tmp, "cli-ledger.md");
+	const e2 = { ...env, SESSION_INSIGHTS_LEDGER: join(tmp, "env-ledger.md") };
+	const out = execFileSync("python3", [join(SCRIPTS, "ledger.py"), "add", "--file", cliLedger,
+		"--id", "flag", "--cue", "edit падает file changed", "--component", "skill",
+		"--lesson", "l", "--evidence", "9 сессий — 27 ошибок edit", "--check", "Could not find"],
+		{ encoding: "utf8", env: e2 });
+	assert(out.includes(cliLedger), out);
+	assert(existsSync(cliLedger), "файл по --file не создан");
+	assert(!existsSync(e2.SESSION_INSIGHTS_LEDGER), "запись ушла в env-путь, а не в --file");
+	// остальные команды читают/пишут тот же файл с флагом
+	const listed = JSON.parse(execFileSync("python3", [join(SCRIPTS, "ledger.py"), "list",
+		"--file", cliLedger, "--json"], { encoding: "utf8", env: e2 }));
+	assert(listed.length === 1 && listed[0].id === "flag", JSON.stringify(listed));
+	execFileSync("python3", [join(SCRIPTS, "ledger.py"), "adopt", "--id", "flag",
+		"--file", cliLedger], { encoding: "utf8", env: e2 });
+	assert(readFileSync(cliLedger, "utf8").includes("adopted"), "adopt не дошёл до --file");
+});
+
 await check("ledger: add/adopt/check/writeback работают на fixtures", () => {
 	run("ledger.py", ["add", "--id", "edit-fresh", "--cue", "edit падает file changed",
 		"--component", "guard", "--lesson", "требовать перечитать файл перед edit",

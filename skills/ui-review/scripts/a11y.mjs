@@ -150,16 +150,17 @@ function probe() {
 		const size = Number.parseFloat(getComputedStyle(el).fontSize);
 		if (size && size < 12 && hasOwnText(el)) f.tiny_font.push(`${sel(el)} ${size}px`);
 
-		if (/^(img|iframe|video|embed|object)$/.test(el.tagName) && !(el.getAttribute("width") && el.getAttribute("height")) && !/aspect-ratio/.test(pos.aspectRatio ? el.getAttribute("style") || "" : "")) {
-			const csAspect = pos.aspectRatio && pos.aspectRatio !== "auto" ? pos.aspectRatio : "";
-			const styleAspect = /aspect-ratio/.test(el.getAttribute("style") || "");
-			if (!csAspect && !styleAspect) f.non_swappable.push(sel(el));
-		}
-
 		const clickable = el.matches("a[href],button,input,select,summary,[role=button],[role=link],[role=checkbox],[role=tab]");
 		if (clickable && (r.width < 24 || r.height < 24)) f.small_target.push(`${sel(el)} ${Math.round(r.width)}x${Math.round(r.height)}px`);
 
 		const pos = cs2(el);
+
+		// «медиа без размеров»: layout знает бокс заранее, только заданы атрибуты width И height
+		// либо в computed style есть aspect-ratio (не только в inline style="").
+		// tagName HTML-элементов заглавный — матч без учёта регистра.
+		if (/^(img|iframe|video|embed|object)$/i.test(el.tagName) && !(el.getAttribute("width") && el.getAttribute("height"))) {
+			if (!pos.aspectRatio || pos.aspectRatio === "auto") f.non_swappable.push(sel(el));
+		}
 		if (/^(fixed|absolute|sticky)$/.test(pos.position) && Number.parseInt(pos.zIndex, 10) > 1000) {
 			f.deep_z.push(`${sel(el)} z-index ${pos.zIndex}`);
 		}

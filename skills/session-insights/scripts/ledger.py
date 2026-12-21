@@ -2,8 +2,9 @@
 """Журнал вмешательств в harness: что заметили, что поменяли, помогло ли.
 
 Один файл (по умолчанию ~/.pi/agent/session-insights/ledger.md, перекатывается
-SESSION_INSIGHTS_LEDGER). Запись заводится ДО правки, verdict выставляется
-после замера. Формат — markdown, чтобы читался глазами и правил руками.
+SESSION_INSIGHTS_LEDGER, а её — флагом --file у любой команды). Запись заводится
+ДО правки, verdict выставляется после замера. Формат — markdown, чтобы читался
+глазами и правил руками.
 
 Запись:
 
@@ -87,7 +88,8 @@ def parse(text: str) -> list[dict]:
     return entries
 
 
-def load(path: Path = LEDGER) -> list[dict]:
+def load(path: Path | None = None) -> list[dict]:
+    path = LEDGER if path is None else path
     if not path.is_file():
         return []
     return parse(path.read_text(encoding="utf-8", errors="replace"))
@@ -101,7 +103,8 @@ def render_entry(e: dict) -> str:
     return "\n".join(lines) + "\n"
 
 
-def append(entry: dict, path: Path = LEDGER) -> None:
+def append(entry: dict, path: Path | None = None) -> None:
+    path = LEDGER if path is None else path
     path.parent.mkdir(parents=True, exist_ok=True)
     new = not path.is_file()
     with path.open("a", encoding="utf-8") as f:
@@ -110,7 +113,7 @@ def append(entry: dict, path: Path = LEDGER) -> None:
         f.write("\n" + render_entry(entry))
 
 
-def patch_fields(entry_id: str, fields: dict[str, str], path: Path = LEDGER) -> bool:
+def patch_fields(entry_id: str, fields: dict[str, str], path: Path | None = None) -> bool:
     """Меняет поля одной записи прямо в тексте файла, всё остальное не трогая.
 
     Пересборка файла из parse() для этого не годилась: parse знает восемь полей и
@@ -118,6 +121,7 @@ def patch_fields(entry_id: str, fields: dict[str, str], path: Path = LEDGER) -> 
     поля и текст до первой записи молча пропадали из durable-журнала после
     `check --apply`.
     """
+    path = LEDGER if path is None else path
     if not path.is_file():
         return False
     text = path.read_text(encoding="utf-8", errors="replace")
@@ -272,8 +276,9 @@ def _block_id(head: str) -> str:
     return m.group(1) if m else ""
 
 
-def remove_entries(ids: list[str], path: Path = LEDGER) -> list[str]:
+def remove_entries(ids: list[str], path: Path | None = None) -> list[str]:
     """Вырезает записи из журнала, возвращает их исходный текст (для архива)."""
+    path = LEDGER if path is None else path
     if not path.is_file():
         return []
     wanted = set(ids)
@@ -450,24 +455,29 @@ def measure_change(e: dict, summaries, window_override: int | None = None,
 def main() -> int:
     p = argparse.ArgumentParser(description=__doc__,
                                 formatter_class=argparse.RawDescriptionHelpFormatter)
+    common = argparse.ArgumentParser(add_help=False)
+    common.add_argument("--file", metavar="PATH",
+                        help="файл журнала (приоритет над SESSION_INSIGHTS_LEDGER)")
     sub = p.add_subparsers(dest="cmd", required=True)
 
-    sp = sub.add_parser("list", help="показать записи")
+    sp = sub.add_parser("list", help="показать записи", parents=[common])
     sp.add_argument("--json", action="store_true")
 
-    sp = sub.add_parser("recall", help="что журнал уже знает (читать до нового анализа)")
+    sp = sub.add_parser("recall", help="что журнал уже знает (читать до нового анализа)",
+                        parents=[common])
     sp.add_argument("--cwd", default="", help="путь проекта: подтянет его scope и упоминания")
     sp.add_argument("--cue", default="", help="форма ситуации черновика — поиск похожих cue")
     sp.add_argument("--limit", type=int, default=10)
     sp.add_argument("--json", action="store_true")
 
-    sp = sub.add_parser("prune", help="унести протухшие записи в архив")
+    sp = sub.add_parser("prune", help="унести протухшие записи в архив", parents=[common])
     sp.add_argument("--stale", type=int, default=90, help="дней с даты записи/вердикта")
     sp.add_argument("--verdicts", default="hurt,reverted",
                     help="verdict'ы через запятую (открытые записи не трогает)")
     sp.add_argument("--dry-run", action="store_true")
 
-    sp = sub.add_parser("add", help="завести запись (верификация обязательна)")
+    sp = sub.add_parser("add", help="завести запись (верификация обязательна)",
+                        parents=[common])
     for name in ("id", "cue", "component", "lesson", "evidence"):
         sp.add_argument(f"--{name.replace('-', '_')}", required=True)
     sp.add_argument("--confidence", default="low")
@@ -475,16 +485,17 @@ def main() -> int:
     sp.add_argument("--scope", default="", help="подстрока cwd для замера")
     sp.add_argument("--window", type=int, default=14, help="окно замера, дней")
 
-    sp = sub.add_parser("adopt", help="зафиксировать дату принятия")
+    sp = sub.add_parser("adopt", help="зафиксировать дату принятия", parents=[common])
     sp.add_argument("--id", required=True)
 
-    sp = sub.add_parser("verdict", help="выставить verdict вручную")
+    sp = sub.add_parser("verdict", help="выставить verdict вручную", parents=[common])
     sp.add_argument("--id", required=True)
     sp.add_argument("--verdict", required=True,
                     choices=["helped", "hurt", "no observed effect", "confounded", "reverted"])
     sp.add_argument("--note")
 
-    sp = sub.add_parser("check", help="частота паттерна до/после даты принятия")
+    sp = sub.add_parser("check", help="частота паттерна до/после даты принятия",
+                        parents=[common])
     sp.add_argument("--id")
     sp.add_argument("--since", default="120d", help="окно сессий для сравнения (default 120d)")
     sp.add_argument("--window", type=int,
@@ -496,6 +507,9 @@ def main() -> int:
     sp.add_argument("--json", action="store_true")
 
     args = p.parse_args()
+    global LEDGER
+    if args.file:
+        LEDGER = Path(args.file)
     entries = load()
 
     if args.cmd == "list":
