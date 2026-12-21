@@ -1,7 +1,7 @@
 /**
  * Subagents — asynchronous sub-agent management for pi (tmux-based).
  *
- * Parent side (this file):
+ * Parent side (this file + sibling modules):
  * - tools: spawn_agent, agents_list, interrupt_agent, resume_agent
  * - command: /spawn [agent] <task...>
  * - live widget with per-agent status (starting/active/waiting/stalled)
@@ -10,108 +10,44 @@
  * - results steered back as a styled custom message
  * - tmux handoff at startup when pi runs outside tmux (config: ask/auto/never)
  *
+ * Module split (без изменения поведения, только раскладка):
+ * - prompts.ts — константы промптов; util.ts — чистые хелперы/форматтеры
+ * - state.ts — общее состояние (running/ctx/config/backend); watch.ts — чистые
+ *   политики watchdog; orphans.ts — след панели и уборщик сирот; completion.ts —
+ *   сайдкары и finishSubagent; spawn.ts — launch-скрипт и spawnAgentInternal;
+ *   handoff.ts — переезд в tmux; render.ts — виджет и отчёт doctor.
+ * Здесь остаются: регистрация tools/commands, watch-цикл, session-lifecycle, doctor.
+ *
  * Child side lives in child.ts (loaded with `pi -e`); the parent registers
  * nothing in child sessions (PI_SUBAGENTS_CHILD_ID guard) — recursive spawns
  * are impossible by construction.
  */
-import { execFile, execFileSync, spawn as spawnProcess } from "node:child_process";
-import { existsSync, mkdirSync, readdirSync, readFileSync, statSync, unlinkSync, writeFileSync } from "node:fs";
-import { fileURLToPath } from "node:url";
+import { existsSync, mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { Text, truncateToWidth } from "@earendil-works/pi-tui";
 import { Type } from "typebox";
-import {
-	AgentDefinition,
-	ActivitySnapshot,
-	ExitSidecar,
-	MuxBackend,
-	PaneInfo,
-	ResultStatus,
-	RunningSubagent,
-	SessionMode,
-	SubagentResultDetails,
-	SurfaceRef,
-} from "./types.ts";
-import { globalConfigPath, isDisabled, loadConfig, persistHandoffPreference, projectConfigPath, SubagentsConfig } from "./config.ts";
-import { createTmuxBackend } from "./tmux-backend.ts";
-import {
-	PARENT_TOOLS,
-	buildChildToolAllowlist,
-	discoverAgents,
-	resolveAgent,
-	resolveChildCwd,
-	resolveSessionMode,
-} from "./agents.ts";
-import { EMPTY_CHILD_USAGE, createChildSession, lastAssistantText, readChildUsage, sessionsRootFor } from "./session.ts";
-import { readJson as readJsonSafe } from "../json-store.ts";
-import { isYolo } from "../yolo-mode.ts";
+import type { RunningSubagent, SubagentResultDetails } from "./types.ts";
+import { globalConfigPath, isDisabled, loadConfig, projectConfigPath, type SubagentsConfig } from "./config.ts";
+import { discoverAgents, resolveAgent } from "./agents.ts";
+import { EMPTY_CHILD_USAGE, lastAssistantText, readChildUsage } from "./session.ts";
+import { artifactDir, ensureBackend, getConfig, getCtx, getPi, running, setConfig, setCtx, setPi } from "./state.ts";
+import { EXIT_SENTINEL_RE, ITERATE_PROMPT, PHASE_FALLBACK_PROMPTS } from "./prompts.ts";
+import { classifyPhase, nextStallAction, shouldCheckSentinel } from "./watch.ts";
+import { dropPaneRecord, sweepOrphanPanes, writePaneRecord } from "./orphans.ts";
+import { findStaleResumedEntry, finishSubagent, readLinesSafe, readSnapshot, readExitSidecar, unlinkExitSidecar, RESULT_CUSTOM_TYPE } from "./completion.ts";
+import { invalidateWidget, renderDoctorReport, updateWidget, type DoctorCheck } from "./render.ts";
+import { HANDOFF_GUARD_ENV, maybeHandoff } from "./handoff.ts";
+import { buildLaunchScript, isDisabledFlag, setSpawnHooks, spawnAgentInternal, waitForShellReady, type SpawnParams } from "./spawn.ts";
+import { execFileAsync, formatElapsedMs, formatTokens, newId } from "./util.ts";
 import { sandboxIsolates } from "../sandbox-state.ts";
 
-const CHILD_SCRIPT = fileURLToPath(new URL("./child.ts", import.meta.url));
-const PARENT_SCRIPT = fileURLToPath(new URL("./index.ts", import.meta.url));
-const WIDGET_KEY = "subagents";
-const RESULT_CUSTOM_TYPE = "subagents.result";
 const REPORT_CUSTOM_TYPE = "subagents.report";
-const HANDOFF_GUARD_ENV = "PI_SUBAGENTS_TMUX_HANDOFF";
-export const EXIT_SENTINEL_RE = /__SUBAGENT_EXIT_(\d+)/;
-
-/**
- * Completion protocol appended to non-auto-exit (interactive) children: they
- * close only via agent_done/agent_ping, and nothing else tells the model to
- * call it — without this prompt the parent waits forever after a finished
- * turn (idle snapshot is "waiting", not "stalled").
- */
-const COMPLETION_PROTOCOL_PROMPT =
-	"COMPLETION PROTOCOL: You are a sub-agent in an interactive session. When the task is fully complete, you MUST call the agent_done tool (no arguments): your last assistant message is delivered to the parent agent and the session closes. " +
-	"If you are blocked on a decision or missing information, call the agent_ping tool with a message describing what you need. " +
-	"Do not end a turn expecting the task to be picked up later — call one of these tools when done or blocked.";
-
-/**
- * Same for auto-exit children: they close on their own after the final turn, and
- * the parent gets the last assistant message. Without this the model often ends
- * the turn with a tool call only (agent_done counts) — the parent then receives
- * an empty summary and has to resume the session to ask for a report.
- */
-const FINAL_REPORT_PROMPT =
-	"FINAL REPORT: you run as a sub-agent — your last assistant message is the result delivered to the parent agent. " +
-	"Write a short text report (what was done, what was verified, what is left) in the same turn you finish, before any final tool call. " +
-	"A final turn that is only a tool call delivers nothing.";
-
-/** Default system prompt for /iterate without an explicit agent definition. */
-const ITERATE_PROMPT =
-	"You are an iteration sub-agent running in a FORKED copy of the parent session: the full parent conversation is your context. " +
-	"Apply the task below on top of that context. Keep changes focused on the task, verify with tests when possible, " +
-	"and finish with a short report: what changed, what was verified, what was left undone (if anything).";
-
-const PHASE_FALLBACK_PROMPTS: Record<"planner" | "worker" | "reviewer", string> = {
-	planner:
-		"You are a planning sub-agent. Do not implement: explore the codebase read-only and finish with a concise plan (goal, ordered steps with file paths, risks, verification commands).",
-	worker:
-		"You are an implementation sub-agent. Execute the given plan precisely with minimal changes, run the relevant tests, do not commit; finish with a report of changes and verification.",
-	reviewer:
-		"You are a code review sub-agent. Review the recent changes (git diff) for correctness, edge cases and test coverage; run available checks; finish with a verdict, issues by severity and notes. Do not fix anything yourself.",
-};
 
 // ── module state (single pi process = one parent session at a time) ──
 
-let latestCtx: ExtensionContext | undefined;
-let configRef: SubagentsConfig | undefined;
-let backend: MuxBackend | undefined;
-/**
- * Работа субагентов должна переживать /reload (включили другое расширение,
- * поправили этот же код): jiti вычисляет модуль заново, поэтому карта живёт на
- * globalThis и новый экземпляр расширения продолжает опекать те же панели.
- * Без этого reload ронял панели (см. closesSurfacesOnShutdown) и терял агентов.
- */
-const RUNNING_KEY = Symbol.for("pi.subagents.running");
-const running: Map<string, RunningSubagent> =
-	((globalThis as unknown as Record<symbol, unknown>)[RUNNING_KEY] ??= new Map<string, RunningSubagent>());
 let watchTimer: NodeJS.Timeout | undefined;
 let tickCount = 0;
-let lastWidgetJson = "";
-
-const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
 
 /** Uniform tool-result details type so TS infers a single TDetails per tool. */
 interface ToolDetails {
@@ -129,526 +65,26 @@ function td(o: Record<string, unknown> = {}): ToolDetails {
 	return o as ToolDetails;
 }
 
-// ── small helpers ──
-
-function newId(): string {
-	return Math.random().toString(16).slice(2, 10);
-}
-
-function quote(arg: string): string {
-	return `'${arg.replace(/'/g, "'\\''")}'`;
-}
-
-function slugify(name: string): string {
-	const slug = name
-		.toLowerCase()
-		.replace(/[^a-z0-9\s-]/g, "")
-		.replace(/\s+/g, "-")
-		.replace(/-+/g, "-")
-		.replace(/^-|-$/g, "");
-	return slug || "subagent";
-}
-
-function formatElapsedMs(ms: number): string {
-	const totalSec = Math.max(0, Math.floor(ms / 1000));
-	const h = Math.floor(totalSec / 3600);
-	const m = Math.floor((totalSec % 3600) / 60);
-	const s = totalSec % 60;
-	if (h > 0) return `${h}h ${m}m`;
-	if (m > 0) return `${m}m ${s}s`;
-	return `${s}s`;
-}
-
-function formatClock(startTime: number): string {
-	const totalSec = Math.max(0, Math.floor((Date.now() - startTime) / 1000));
-	const m = Math.floor(totalSec / 60);
-	const s = totalSec % 60;
-	return `${String(m).padStart(2, "0")}:${String(s).padStart(2, "0")}`;
-}
-
-function formatTokens(n: number): string {
-	if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(1)}M`;
-	if (n >= 1000) return `${(n / 1000).toFixed(1)}k`;
-	return String(n);
-}
-
-function formatUsage(r: RunningSubagent): string | undefined {
-	const u = r.usage;
-	if (!u || (u.total === 0 && u.cost === 0)) return undefined;
-	const cost = u.cost > 0 ? ` $${u.cost < 0.01 ? u.cost.toFixed(4) : u.cost.toFixed(2)}` : "";
-	return ` · ${formatTokens(u.total)} tok${cost}`;
-}
-
-function execFileAsync(cmd: string, args: string[], timeoutMs = 3000): Promise<{ ok: true; stdout: string } | { ok: false; error: string }> {
-	return new Promise((res) => {
-		execFile(cmd, args, { timeout: timeoutMs }, (err, stdout) => {
-			if (err) res({ ok: false, error: (err as Error).message.split("\n")[0] });
-			else res({ ok: true, stdout: (stdout as string).trim() });
-		});
-	});
-}
-
-/** Last non-empty line of a shell pane ending with a prompt marker. */
-const PROMPT_TAIL_RE = /[$>❯#%]\s*$/;
-
-/**
- * Smart shell-ready: poll capture-pane until the pane's last non-empty line
- * looks like a prompt (last char is one of $ > ❯ # %). Replaces a blind
- * fixed delay; `timeoutMs` is the MAX wait — on timeout the caller proceeds
- * anyway (launch is best-effort, the sentinel/crash path covers the rest).
- * Returns true when a prompt marker was seen.
- */
-export async function waitForShellReady(
-	backend: MuxBackend,
-	surface: SurfaceRef,
-	timeoutMs: number,
-	pollMs = 125,
-): Promise<boolean> {
-	if (timeoutMs <= 0) return false;
-	const deadline = Date.now() + timeoutMs;
-	for (;;) {
-		try {
-			const tail = await backend.captureTail(surface, 6);
-			const lines = tail.split("\n").map((l) => l.replace(/\s+$/, "")).filter((l) => l.length > 0);
-			const last = lines[lines.length - 1] ?? "";
-			if (last && PROMPT_TAIL_RE.test(last)) return true;
-		} catch {
-			// Pane not capturable yet: keep waiting.
-		}
-		if (Date.now() >= deadline) return false;
-		await sleep(Math.min(pollMs, Math.max(1, deadline - Date.now())));
-	}
-}
-
-function readSnapshot(file: string, childId: string): ActivitySnapshot | undefined {
-	const data = readJsonSafe<Partial<ActivitySnapshot>>(file);
-	if (!data || data.v !== 1 || data.childId !== childId || typeof data.ts !== "number") return undefined;
-	return data as ActivitySnapshot;
-}
-
-export function readExitSidecar(sessionFile: string): ExitSidecar | undefined {
-	const data = readJsonSafe<Partial<ExitSidecar>>(`${sessionFile}.exit`);
-	if (!data || (data.type !== "done" && data.type !== "ping" && data.type !== "error")) return undefined;
-	return data as ExitSidecar;
-}
-
-/** Сайдкар снимается только после УСПЕШНОЙ обработки: бросок в finishSubagent
- *  иначе терял результат навсегда (файл удалён, повторного чтения нет). */
-export function unlinkExitSidecar(sessionFile: string): void {
-	try {
-		unlinkSync(`${sessionFile}.exit`);
-	} catch {}
-}
-
-function artifactDir(): string | undefined {
-	const sm = latestCtx?.sessionManager;
-	if (!sm) return undefined;
-	const dir = sm.getSessionDir();
-	const id = sm.getSessionId();
-	if (!dir || !id) return undefined;
-	return join(dir, "artifacts", id);
-}
-
-function ensureBackend(): MuxBackend {
-	backend ??= createTmuxBackend();
-	return backend;
-}
-
-// ── widget ──
-
-function activityLabel(r: RunningSubagent): string {
-	if (r.phase === "active") {
-		const tool = r.lastSnapshot?.toolActive ? r.lastSnapshot.toolName : undefined;
-		return tool ? `active · ${tool}` : "active";
-	}
-	return r.phase === "starting" ? "starting…" : r.phase;
-}
-
-export function widgetLines(list: RunningSubagent[]): string[] | undefined {
-	const rows = list.filter((r) => !r.finished);
-	if (rows.length === 0) return undefined;
-	rows.sort((a, b) => a.startTime - b.startTime);
-	const width = 64;
-	const title = ` Subagents — ${rows.length} running `;
-	// Top border must be exactly `width` chars: "╭─" (2) + title + dashes + "╮" (1).
-	const top = `╭─${title}${"─".repeat(Math.max(1, width - title.length - 3))}╮`;
-	const lines = [top];
-	for (const r of rows) {
-		const label = `${r.name}${r.agent ? ` (${r.agent})` : ""}`;
-		const state = activityLabel(r);
-		const usage = formatUsage(r) ?? "";
-		const clock = formatClock(r.startTime);
-		const row = ` ${clock}  ${truncateToWidth(label, Math.max(8, width - 14 - state.length - usage.length - 2))}  ${state}${usage}`;
-		lines.push(truncateToWidth(row.padEnd(width), width));
-	}
-	lines.push(`╰${"─".repeat(width - 2)}╯`);
-	return lines;
-}
-
-function updateWidget(): void {
-	const ui = latestCtx?.ui;
-	if (!ui || !configRef?.widget.enabled) return;
-	const lines = widgetLines([...running.values()]);
-	const key = JSON.stringify(lines);
-	if (key === lastWidgetJson) return;
-	lastWidgetJson = key;
-	ui.setWidget(WIDGET_KEY, lines);
-}
-
-// ── completion handling ──
-
-export function resultText(status: ResultStatus, name: string, summary?: string, ping?: { message: string }, errorMessage?: string, sessionFile?: string): string {
-	if (status === "ping") {
-		return `Sub-agent "${name}" needs help: ${ping?.message ?? ""}\nSession: ${sessionFile ?? "(unknown)"} — respond with resume_agent (sessionPath + message).`;
-	}
-	if (status === "error") {
-		return `Sub-agent "${name}" FAILED: ${errorMessage ?? "unknown error"}. Session: ${sessionFile ?? "(unknown)"}`;
-	}
-	if (!summary) {
-		return `Sub-agent "${name}" finished, but did not write a final answer (empty summary). If an answer is needed — resume_agent (sessionPath + message asking for a final report).\nSession: ${sessionFile ?? "(unknown)"}`;
-	}
-	return `Sub-agent "${name}" finished (done).\nSummary:\n${summary}\nSession: ${sessionFile ?? "(unknown)"}`;
-}
-
-async function finishSubagent(r: RunningSubagent, sidecar: ExitSidecar | { type: "error"; exitCode: number; errorMessage?: string }, via: "sidecar" | "crash" | "sentinel"): Promise<void> {
-	if (r.finished) return;
-	r.finished = true;
-	const config = configRef;
-	const status: ResultStatus = sidecar.type === "ping" ? "ping" : sidecar.type === "done" ? "done" : "error";
-
-	const lines = readLinesSafe(r.sessionFile);
-	const summary = lastAssistantText(lines);
-	const errorMessage = sidecar.type === "error" ? sidecar.errorMessage : undefined;
-	// Final usage read (from offset 0) — covers the last turn written between
-	// the last watch tick and the exit sidecar.
-	const usage = readChildUsage(r.sessionFile, 0).usage;
-
-	let keepSurface = false;
-	if (status === "error" && config?.cleanup.keepOnError) keepSurface = true;
-	if (status !== "error" && config?.cleanup.killSurfaceOnExit === false) keepSurface = true;
-	if (!keepSurface) {
-		try {
-			await ensureBackend().close(r.surface);
-		} catch {}
-		// close глотает любые ошибки («уже нет»), поэтому след снимаем только по факту
-		// отсутствия панели: упавший kill-pane иначе оставил бы живую панель без следа.
-		if (!(await ensureBackend().isAlive(r.surface))) dropPaneRecord(r);
-	}
-
-	const details: SubagentResultDetails = {
-		status,
-		name: r.name,
-		id: r.id,
-		agent: r.agent,
-		exitCode: sidecar.exitCode,
-		elapsedMs: Date.now() - r.startTime,
-		sessionFile: r.sessionFile,
-		...(summary ? { summary } : {}),
-		...(status === "done" && !summary ? { noSummary: true } : {}),
-		...(usage.total > 0 ? { tokens: { input: usage.input, output: usage.output, total: usage.total } } : {}),
-		...(usage.cost > 0 ? { costUsd: usage.cost } : {}),
-		...(status === "ping" ? { ping: { message: (sidecar as { message?: string }).message ?? "" } } : {}),
-		...(status === "error" ? { errorMessage: errorMessage ?? `Surface lost via ${via}; no completion sidecar was written.` } : {}),
-	};
-
-	latestCtx?.ui.notify(
-		status === "done" ? `subagents: ${r.name} finished${summary ? "" : " (no final answer)"}` : status === "ping" ? `subagents: ${r.name} pings the parent` : `subagents: ${r.name} failed`,
-		status === "done" ? "info" : "warning",
-	);
-
-	// Steer the result into the parent session and wake the agent.
-	// Доставка — последний необратимый шаг: запись убирается из running только
-	// после неё, иначе бросок в sendMessage терял ребёнка и сайдкар навсегда
-	// (вызывающий по catch откатывает finished и повторяет на следующем тике).
-	piRef?.sendMessage(
-		{
-			customType: RESULT_CUSTOM_TYPE,
-			content: resultText(status, r.name, summary, details.ping, details.errorMessage, r.sessionFile),
-			display: true,
-			details,
-		},
-		{ triggerTurn: true, deliverAs: "steer" },
-	);
-
-	running.delete(r.id);
-	updateWidget();
-}
-
-function readLinesSafe(file: string): string[] {
-	try {
-		if (!existsSync(file)) return [];
-		return readFileSync(file, "utf8").split("\n");
-	} catch {
-		return [];
-	}
-}
-
 // ── watch loop ──
 
-export function classifyPhase(r: RunningSubagent, now: number, staleMs: number): RunningSubagent["phase"] {
-	const snap = r.lastSnapshot;
-	if (!snap) return "starting";
-	const age = now - snap.ts;
-	const wasBusy = snap.agentActive || snap.turnActive || snap.providerActive || snap.toolActive;
-	if (age > staleMs) {
-		// A stale snapshot is only alarming if the child was mid-work;
-		// an idle "waiting" child legitimately produces no events.
-		return wasBusy ? "stalled" : "waiting";
-	}
-	return wasBusy ? "active" : "waiting";
-}
-
-/**
- * Stall notification policy: "first" (never notified yet), "reping" (stall
- * persists and the reping interval elapsed), "none".
- */
-export function nextStallAction(
-	r: { stallPingSent: boolean; lastStallPingTs?: number },
-	now: number,
-	config: { watchdog: { stallRepingTicks?: number }; watch: { intervalMs: number } },
-): "first" | "reping" | "none" {
-	if (!r.stallPingSent) return "first";
-	const repingTicks = config.watchdog.stallRepingTicks ?? 0;
-	if (repingTicks <= 0) return "none";
-	// lastStallPingTs missing (legacy/edge): treat the stall as long enough for a reping.
-	if (now - (r.lastStallPingTs ?? 0) >= repingTicks * config.watch.intervalMs) return "reping";
-	return "none";
-}
-
-/**
- * Sentinel crash-fallback gate: fire when the snapshot is stale for >2×staleMs, or when
- * the child never wrote an activity snapshot (died before the first one, e.g. `pi`
- * crashed at startup) — the latter only after the startTime gate (staleMs) so we don't
- * capture-pane on freshly spawned children.
- */
-export function shouldCheckSentinel(
-	r: { lastSnapshot?: { ts: number }; startTime: number },
-	now: number,
-	config: { watchdog: { snapshotStaleMs: number } },
-): boolean {
-	if (!r.lastSnapshot) return now - r.startTime > config.watchdog.snapshotStaleMs;
-	return now - r.lastSnapshot.ts > config.watchdog.snapshotStaleMs * 2;
-}
-
-/**
- * Только выход из pi ("quit") имеет право закрыть панели субагентов. Reload и
- * замена сессии (new/resume/fork) роняли работающие прогоны: включение другого
- * расширения = /reload = убить все панели.
- */
-export function closesSurfacesOnShutdown(reason: string | undefined): boolean {
-	return reason === "quit";
-}
-
-/**
- * Old `running` entry for a session being resumed: same sessionFile, not finished, id != newId.
- * The `.exit` sidecar is shared per sessionFile and consumed by the first reader, so only the
- * resumed entry may stay live for that file.
- */
-export function findStaleResumedEntry(
-	entries: Iterable<{ id: string; sessionFile: string; finished: boolean }>,
-	sessionFile: string,
-	newId: string,
-): { id: string; sessionFile: string; finished: boolean } | undefined {
-	for (const e of entries) if (e.sessionFile === sessionFile && e.id !== newId && !e.finished) return e;
-	return undefined;
-}
-
-// ── след панели (для уборщика панелей-сирот) ──
-
-/** Путь следа: у пути активности суффикс `.activity.json` заменяется на `.pane`; в файле одна строка — pane id. */
-export function paneRecordFile(activityFile: string): string {
-	return activityFile.replace(/\.activity\.json$/, "") + ".pane";
-}
-
-/**
- * След пишется сразу после успешного createSurface: панель уже есть, pi ещё
- * может не подняться — след нужен уборщику и в этом случае. Ошибки fs глотаем:
- * след — удобство, а не условие жизни ребёнка.
- */
-export function writePaneRecord(r: { activityFile: string }, paneId: string): void {
-	try {
-		writeFileSync(paneRecordFile(r.activityFile), `${paneId}\n`, "utf8");
-	} catch {}
-}
-
-/** Удаляет след там, где зовётся close; отсутствующий файл — не ошибка (лишний drop допустим). */
-export function dropPaneRecord(r: { activityFile: string }): void {
-	try {
-		unlinkSync(paneRecordFile(r.activityFile));
-	} catch {}
-}
-
-// ── уборщик панелей-сирот ──
-
-/** Панель закрываем, только если следа старше этого срока: меньше — это легитимный старт. */
-export const ORPHAN_GRACE_MS = 120_000;
-
-/** За один свип закрываем не больше N панелей: capture-pane и kill-pane — синхронные execFileSync,
- *  двадцать сирот подряд это ~60 процессов и замороженный UI на секунды. Остаток — в следующий свип. */
-export const SWEEP_MAX_CLOSES = 5;
-
-/** Значения pane_current_command, когда в панели снова оболочка (login-форма с дефисом обязательна). */
-export const SHELL_COMMANDS: Set<string> = new Set(["zsh", "bash", "sh", "fish", "dash", "login"]);
-
-/** Оболочка ли это: список плюс login-форма (`tmux` показывает её как argv[0] с дефисом). */
-export const isShellCmd = (cmd: string): boolean => SHELL_COMMANDS.has(cmd) || cmd.startsWith("-");
-
-/** След указывает на панель, созданную СВЕЖЕЕ метки => pane id переиспользован (сервер tmux
- *  перезапустили). Такую панель не трогаем, а след больше никогда не станет нашим — его снимаем.
- *  Якорь в панели — createdSec: точное время панели (tmux ≤ 3.6) или время её сессии
- *  (tmux 3.7+, где pane_created убран) — в обоих случаях оно не позже самой панели. */
-export function trailPointsToForeignPane(p: PaneInfo, nowMs: number, ageMs: number): boolean {
-	return p.createdSec > Math.floor((nowMs - ageMs) / 1000) + 2; // допуск округления tmux до секунды
-}
-
-/**
- * Кандидат на закрытие: панель мертва ИЛИ в ней снова оболочка, следу старше grace,
- * это не наша панель, панель НЕ моложе следа и в неё никто не смотрит. Возраст — защита от
- * переиспользования pane id: после рестарта tmux-сервера адреса идут с %0, и под нашим следом
- * может сидеть свежая чужая оболочка. Всё, что не оболочка и не мертво (vim, node), живым
- * считаем консервативно — чужое не убиваем.
- * livePanes — панели детей, которых родитель ещё опекает (running, !finished): не закрываем
- * никогда, каким бы cmd ни был. Ребёнок, запущенный через `bash launch.sh`, при job control
- * даёт pane_current_command=bash, а живой pi — его потомок: «оболочка» здесь не признак смерти.
- * Мёртвых опекаемых ловит crash-путь/sentinel в watchTick, уборщик им не нужен.
- */
-export function orphanCandidate(o: {
-	paneId: string;
-	nowMs: number;
-	ageMs: number;
-	graceMs: number;
-	selfPane: string;
-	panes: Map<string, PaneInfo>;
-	isShell: (cmd: string) => boolean;
-	livePanes?: Set<string>;
-}): boolean {
-	if (o.paneId === o.selfPane) return false;
-	if (o.livePanes?.has(o.paneId)) return false; // живой ребёнок — опекаем, не подглядываем по cmd
-	const p = o.panes.get(o.paneId);
-	if (!p) return false; // панели уже нет — молча уберём след
-	if (p.watched) return false; // человек смотрит в панель — не закрываем; уйдёт — закроем в следующий свип
-	if (o.ageMs < o.graceMs) return false; // стартующий ребёнок
-	if (trailPointsToForeignPane(p, o.nowMs, o.ageMs)) return false; // панель новее следа => не наша
-	return p.dead || o.isShell(p.cmd);
-}
-
-/**
- * Один свип по следам в dir: побитый след не трогаем вообще, след пропавшей панели
- * убираем молча, кандидата отдаём close (проводка сама делает capture-pane, notify и
- * kill-pane) и только тогда снимаем след. Возвращает закрытые pane id.
- */
-export function sweepPaneRecords(
-	dir: string,
-	panes: Map<string, PaneInfo>,
-	nowMs: number,
-	graceMs: number,
-	selfPane: string,
-	isShell: (cmd: string) => boolean,
-	close: (paneId: string, trailFile: string, ageMs: number) => boolean | void,
-	livePanes?: Set<string>,
-): string[] {
-	const closed: string[] = [];
-	let files: string[] = [];
-	try {
-		files = readdirSync(dir).filter((f) => f.endsWith(".pane"));
-	} catch {
-		return closed;
-	}
-	for (const f of files) {
-		const file = join(dir, f);
-		let paneId = "";
-		let ageMs = 0;
-		try {
-			paneId = readFileSync(file, "utf8").trim();
-			if (!/^%\d+$/.test(paneId)) continue; // побитый след: ни панели, ни файла не касаемся
-			ageMs = nowMs - statSync(file).mtimeMs;
-		} catch {
-			continue;
-		}
-		if (!panes.has(paneId)) {
-			try { unlinkSync(file); } catch {} // панели нет в tmux — след долой, шума нет
-			continue;
-		}
-		const p = panes.get(paneId)!;
-		if (trailPointsToForeignPane(p, nowMs, ageMs)) {
-			try { unlinkSync(file); } catch {} // след навсегда чужой — молча снимаем, панели не касаемся
-			continue;
-		}
-		if (!orphanCandidate({ paneId, nowMs, ageMs, graceMs, selfPane, panes, isShell, livePanes })) continue;
-		let closedNow: boolean | void;
-		try {
-			closedNow = close(paneId, f, ageMs);
-		} catch {
-			continue;
-		} // close упал — след остаётся, попробуем в следующий свип
-		if (closedNow === false) continue; // close сам снимет след после подтверждения смерти панели
-		try { unlinkSync(file); } catch {}
-		closed.push(paneId);
-	}
-	return closed;
-}
-
-/**
- * Уборка НАШИХ осиротевших панелей: след → один снимок панелей → кандидата закрыть,
- * хвост экрана в уведомление. Чужие панели (не из нашего каталога следов) не трогаем никогда.
- */
-let sweepInFlight = false;
-
-async function sweepOrphanPanes(): Promise<void> {
-	// session_start и тиковый свип могут пересечься: второй заход ничего нового не увидит,
-	// а синхронные tmux-вызовы сложились бы в очередь на паузу UI.
-	if (sweepInFlight) return;
-	sweepInFlight = true;
-	try {
-		const ctx = latestCtx;
-		const dir = artifactDir();
-		if (!ctx || !dir) return;
-		const b = ensureBackend();
-		const panes = await b.listPanes();
-		if (panes.size === 0) return; // tmux не ответил (или панелей нет) — решений не принимаем
-		const self = process.env.TMUX_PANE ?? "";
-		// Панели живых детей, за которыми следим отсюда: у запуска через bash лидер группы —
-		// bash, и tmux показывает cmd=bash даже когда pi внутри жив. Для уборщика они невидимы.
-		const livePanes = new Set(
-			[...running.values()].filter((r) => !r.finished && r.surface.target).map((r) => r.surface.target),
-		);
-		let quota = SWEEP_MAX_CLOSES;
-		sweepPaneRecords(dir, panes, Date.now(), ORPHAN_GRACE_MS, self, isShellCmd, (paneId, trailFile, ageMs) => {
-			if (quota-- <= 0) throw new Error("квота свипа исчерпана — остаток в следующий свип");
-			const who = trailFile.replace(/\.pane$/, "").replace(/-[^-]+$/, "");
-			// capture-pane до kill-pane: бэкенд выполняет tmux-вызов синхронно внутри, поэтому
-			// порядок вызовов здесь и есть порядок действий в tmux (уведомление придёт следом).
-			void b.captureTail({ kind: "pane", target: paneId }, 8).then((tail) => {
-				ctx.ui.notify(`subagents: закрыл панель ${paneId} (${who}): pi вышел ${Math.max(1, Math.round(ageMs / 60_000))} мин назад · ${tail.trimEnd().split("\n").slice(-3).join(" \u23ce ")}`, "info");
-			});
-			// shortcut был: close глотает ошибки kill-pane, след снимался всегда —
-			// живая панель без следа становилась невидима уборщику навсегда.
-			// Теперь след снимается только после подтверждения отсутствия панели;
-			// не подтвердилось — след жив, следующий свип повторит попытку.
-			void (async () => {
-				await b.close({ kind: "pane", target: paneId });
-				if (await b.isAlive({ kind: "pane", target: paneId })) return;
-				try {
-					unlinkSync(join(dir, trailFile));
-				} catch {}
-			})().catch(() => {});
-			return false;
-		}, livePanes);
-	} finally {
-		sweepInFlight = false;
-	}
+async function sweepOrphans(): Promise<void> {
+	// Как в оригинале: без ctx/каталога артефактов решений не принимаем.
+	const ctx = getCtx();
+	const dir = artifactDir();
+	if (!ctx || !dir) return;
+	await sweepOrphanPanes({ notify: (text, level) => ctx.ui.notify(text, level) }, ensureBackend(), dir, running);
 }
 
 async function watchTick(): Promise<void> {
 	tickCount += 1;
 	if (tickCount % 30 === 0) refreshConfig();
 	// Раз в 20 тиков убираем сирот: пока есть живые дети, их панели могут умирать молча.
-	if (tickCount % 20 === 0) await sweepOrphanPanes().catch(() => {});
-	const config = configRef;
+	if (tickCount % 20 === 0) await sweepOrphans().catch(() => {});
+	const config = getConfig();
 	if (!config) return;
 	const live = [...running.values()].filter((r) => !r.finished);
 	if (live.length === 0) {
-		lastWidgetJson = "";
+		invalidateWidget();
 		updateWidget();
 		stopWatch(); // последний субагент завершился — до следующего spawn таймер не нужен
 		return;
@@ -732,11 +168,11 @@ async function watchTick(): Promise<void> {
 			if (stallAction === "first") {
 				r.stallPingSent = true;
 				r.lastStallPingTs = now;
-				latestCtx?.ui.notify(`subagents: ${r.name} looks stalled (no activity snapshot for ${Math.round(config.watchdog.snapshotStaleMs / 1000)}s)`, "warning");
+				getCtx()?.ui.notify(`subagents: ${r.name} looks stalled (no activity snapshot for ${Math.round(config.watchdog.snapshotStaleMs / 1000)}s)`, "warning");
 			} else if (stallAction === "reping") {
 				r.lastStallPingTs = now;
 				const stallSec = Math.round((now - (r.lastSnapshot?.ts ?? now)) / 1000);
-				latestCtx?.ui.notify(`subagents: ${r.name} still stalled (no snapshot for ${stallSec}s)`, "warning");
+				getCtx()?.ui.notify(`subagents: ${r.name} still stalled (no snapshot for ${stallSec}s)`, "warning");
 			}
 		}
 		if (r.phase !== "stalled" && r.stallPingSent) {
@@ -770,7 +206,7 @@ async function watchTick(): Promise<void> {
 
 	// Refresh elapsed clocks every ~5 ticks even if phases did not change.
 	if (tickCount % 5 === 0) {
-		lastWidgetJson = "";
+		invalidateWidget();
 		updateWidget();
 	} else {
 		updateWidget();
@@ -778,8 +214,16 @@ async function watchTick(): Promise<void> {
 }
 
 function refreshConfig(): void {
-	if (!latestCtx) return;
-	configRef = loadConfig({ cwd: latestCtx.cwd, projectTrusted: latestCtx.isProjectTrusted() });
+	const ctx = getCtx();
+	if (!ctx) return;
+	setConfig(loadConfig({ cwd: ctx.cwd, projectTrusted: ctx.isProjectTrusted() }));
+}
+
+/** Lazy-init configRef как в оригинале (`configRef ?? (configRef = loadConfig(...))`). */
+function ensureConfig(ctx: ExtensionContext): SubagentsConfig {
+	const c = loadConfig({ cwd: ctx.cwd, projectTrusted: ctx.isProjectTrusted() });
+	setConfig(c);
+	return c;
 }
 
 /** Таймер нужен, только пока живёт хотя бы один субагент: без него тик вхолостую
@@ -788,7 +232,7 @@ function startWatch(): void {
 	if (watchTimer) return;
 	watchTimer = setInterval(() => {
 		void watchTick().catch(() => {});
-	}, configRef?.watch.intervalMs ?? 1000);
+	}, getConfig()?.watch.intervalMs ?? 1000);
 	watchTimer.unref();
 }
 
@@ -798,321 +242,11 @@ function stopWatch(): void {
 	watchTimer = undefined;
 }
 
-// ── spawn ──
-
-export interface SpawnParams {
-	task: string;
-	name?: string;
-	agent?: string;
-	fork?: boolean;
-	interactive?: boolean;
-	model?: string;
-	thinking?: string;
-	systemPrompt?: string;
-	skills?: string;
-	tools?: string;
-	cwd?: string;
-}
-
-export type SpawnOutcome =
-	| { ok: true; id: string; name: string; sessionFile: string; surface: string }
-	| { ok: false; error: string; code?: "disabled" | "backend" | "limit" | "unknown-agent" | "no-session" | "error" };
-
-export function buildLaunchScript(opts: {
-	r: RunningSubagent;
-	def: AgentDefinition | undefined;
-	params: SpawnParams;
-	childCwd: string;
-	model: string | undefined;
-	systemPromptFile?: string;
-	childSessionFile: string;
-	resumeMessage?: string;
-	autoExit: boolean;
-	childExtensions?: "none" | "all";
-}): string {
-	const { r, def, params, childCwd, model, systemPromptFile, childSessionFile, resumeMessage, autoExit } = opts;
-	const skills = (params.skills ?? def?.skills ?? "")
-		.split(",")
-		.map((s) => s.trim())
-		.filter(Boolean);
-
-	const parts: string[] = ["pi", "--session", childSessionFile, "-e", CHILD_SCRIPT];
-	// Deterministic child environment: global extensions can block the child
-	// (trust dialogs, interactive prompts) and are a recursion surface. Switch
-	// to "all" via config child.extensions when the sub-agent needs them.
-	if (opts.childExtensions !== "all") parts.push("--no-extensions");
-	// Opt-in recursive spawning: the child loads the parent extension back and
-	// keeps the spawning tools (guard env lets the extension register them).
-	const spawning = def?.spawning === true;
-	if (spawning) parts.push("-e", PARENT_SCRIPT);
-	if (model) parts.push("--model", model);
-	const allowlist = buildChildToolAllowlist(def, params.tools, { spawning });
-	if (allowlist) parts.push("--tools", allowlist);
-	// The child must never see parent-side spawning tools unless its agent
-	// definition opts in (defense in depth; deny-tools always applies).
-	const deny = (def?.denyTools ?? "")
-		.split(",")
-		.map((t) => t.trim())
-		.filter(Boolean);
-	const excluded = spawning ? deny : [...PARENT_TOOLS.split(","), ...deny];
-	if (excluded.length > 0) parts.push("--exclude-tools", excluded.join(","));
-	if (systemPromptFile) parts.push("--append-system-prompt", systemPromptFile);
-	parts.push("--");
-	for (const skill of skills) parts.push(`/skill:${skill}`);
-	const prompt = params.task ?? resumeMessage ?? "";
-	if (prompt) parts.push(prompt);
-
-	const quoted = parts.map((p) => (p.includes(" ") ? quote(p) : p)).join(" ");
-	// PI_CMDER_ROLE=agent — дочерняя панель не должна претендовать на роль conductor'а проекта (лок .pi/pipeline/conductor.lock в pi-commander).
-	const envPrefix = [
-		`PI_SUBAGENTS_CHILD_ID=${r.id}`,
-		`PI_SUBAGENTS_ACTIVITY_FILE=${quote(r.activityFile)}`,
-		`PI_SUBAGENTS_SESSION_FILE=${quote(r.sessionFile)}`,
-		`PI_SUBAGENTS_AUTO_EXIT=${autoExit ? "1" : "0"}`,
-		"PI_CMDER_ROLE=agent",
-		...(spawning ? ["PI_SUBAGENTS_SPAWNING=1"] : []),
-	].join(" ");
-
-	return [
-		"#!/bin/bash",
-		`# subagent launch: ${r.name} (id ${r.id})`,
-		`cd ${quote(childCwd)}`,
-		`${envPrefix} ${quoted}`,
-		`echo "__SUBAGENT_EXIT_$?"`,
-	].join("\n");
-}
-
-export function isDisabledFlag(pi: ExtensionAPI): boolean {
-	try {
-		return isDisabled(process.env, pi.getFlag("subagents-disabled"));
-	} catch {
-		return isDisabled(process.env);
-	}
-}
-
-export async function spawnAgentInternal(params: SpawnParams, pi: ExtensionAPI): Promise<SpawnOutcome> {
-	const ctx = latestCtx;
-	if (!ctx) return { ok: false, error: "Subagents are not ready yet (session not started).", code: "error" };
-	const config = configRef ?? (configRef = loadConfig({ cwd: ctx.cwd, projectTrusted: ctx.isProjectTrusted() }));
-
-	if (isDisabledFlag(pi)) {
-		return { ok: false, error: "Subagents are disabled (PI_SUBAGENTS_DISABLED=1 or --subagents-disabled).", code: "disabled" };
-	}
-
-	const def = params.agent ? resolveAgent(ctx.cwd, params.agent) : undefined;
-	if (params.agent && !def) {
-		const available = discoverAgents(ctx.cwd).map((d) => d.name).join(", ") || "(none)";
-		return { ok: false, error: `Unknown agent "${params.agent}". Available: ${available}`, code: "unknown-agent" };
-	}
-
-	const probe = await ensureBackend().probe();
-	if (!probe.ok) {
-		return {
-			ok: false,
-			error: `Subagents need pi to run inside tmux (${probe.detail ?? "tmux unavailable"}). Start pi with: tmux new -A -s ${quote(config.tmux.sessionName)} '${config.tmux.sessionCommand}'.`,
-			code: "backend",
-		};
-	}
-
-	const liveCount = [...running.values()].filter((r) => !r.finished).length;
-	if (liveCount >= config.limits.maxConcurrent) {
-		return { ok: false, error: `Concurrency limit reached (${config.limits.maxConcurrent}). Wait for a sub-agent to finish.`, code: "limit" };
-	}
-
-	const parentSessionFile = ctx.sessionManager.getSessionFile();
-	if (!parentSessionFile) {
-		return { ok: false, error: "No parent session file available.", code: "no-session" };
-	}
-
-	const id = newId();
-	const name = params.name?.trim() || def?.name || "subagent";
-	const childCwd = resolveChildCwd(def, params.cwd, ctx.cwd);
-	const mode: SessionMode = resolveSessionMode(def, params.fork);
-	// Auto-exit is the default contract ("result is delivered automatically").
-	// Interactive agents (auto-exit: false) rely on agent_done instead.
-	const autoExit = def?.autoExit ?? true;
-	const interactive = params.interactive ?? def?.interactive ?? !autoExit;
-
-	const branchEntries =
-		mode === "fork" ? ((ctx.sessionManager.getBranch() as unknown as Array<Record<string, unknown>>).filter((e) => e?.type !== "session")) : undefined;
-
-	const session = createChildSession({
-		mode,
-		// getSessionDir() is the per-cwd subdir of the sessions root (session.ts).
-		sessionsRoot: sessionsRootFor(ctx.sessionManager.getSessionDir()),
-		cwd: childCwd,
-		parentSessionFile,
-		parentBranchEntries: branchEntries,
-	});
-
-	const dir = artifactDir() ?? join(ctx.sessionManager.getSessionDir(), "artifacts");
-	mkdirSync(dir, { recursive: true });
-	const r: RunningSubagent = {
-		id,
-		name,
-		agent: params.agent,
-		task: params.task,
-		surface: { kind: "pane", target: "" },
-		sessionFile: session.file,
-		activityFile: join(dir, `${slugify(name)}-${id}.activity.json`),
-		launchScript: join(dir, `${slugify(name)}-${id}.launch.sh`),
-		startTime: Date.now(),
-		autoExit,
-		interactive,
-		phase: "starting",
-		stallPingSent: false,
-		finished: false,
-	};
-
-	// Reserve the slot immediately (synchronously after the limit check) so that
-	// concurrent spawn calls cannot all pass the check against a stale count.
-	running.set(id, r);
-	startWatch();
-	updateWidget();
-
-	let surface;
-	try {
-		surface = await ensureBackend().createSurface({ name });
-	} catch (err) {
-		running.delete(id);
-		updateWidget();
-		try {
-			unlinkSync(session.file);
-		} catch {}
-		return { ok: false, error: `Failed to create tmux surface: ${(err as Error).message}`, code: "backend" };
-	}
-	r.surface = surface;
-	// Панель есть, pi ещё может не подняться — след обязан существовать уже сейчас.
-	writePaneRecord(r, surface.target);
-
-	let systemPromptFile: string | undefined;
-	const systemPrompt = [def?.body || params.systemPrompt, autoExit ? FINAL_REPORT_PROMPT : COMPLETION_PROTOCOL_PROMPT]
-		.filter(Boolean)
-		.join("\n\n");
-	if (systemPrompt) {
-		systemPromptFile = join(dir, `${slugify(name)}-${id}.systemprompt.md`);
-		writeFileSync(systemPromptFile, systemPrompt, "utf8");
-	}
-
-	const model = params.model ?? def?.model;
-	const thinking = params.thinking ?? def?.thinking;
-	const modelArg = model ? `${model}${thinking ? `:${thinking}` : ""}` : undefined;
-
-	const script = buildLaunchScript({
-		r,
-		def,
-		params,
-		childCwd,
-		model: modelArg,
-		systemPromptFile,
-		childSessionFile: session.file,
-		autoExit,
-		childExtensions: config.child?.extensions,
-	});
-	writeFileSync(r.launchScript, script, "utf8");
-
-	try {
-		// Smart shell-ready: wait for a prompt marker (max shellReadyMs), then send.
-		await waitForShellReady(ensureBackend(), surface, config.tmux.shellReadyMs);
-		await ensureBackend().sendCommand(surface, r.launchScript);
-	} catch (err) {
-		running.delete(id);
-		updateWidget();
-		try {
-			await ensureBackend().close(surface);
-		} catch {}
-		if (!(await ensureBackend().isAlive(surface))) dropPaneRecord(r);
-		return { ok: false, error: `Failed to launch sub-agent: ${(err as Error).message}`, code: "error" };
-	}
-
-	return { ok: true, id, name, sessionFile: session.file, surface: surface.target };
-}
-
-// ── tmux handoff (pi started outside tmux) ──
-
-function handoffPossible(ctx: ExtensionContext): boolean {
-	return (
-		!isDisabled(process.env) &&
-		ctx.mode === "tui" &&
-		!process.env.TMUX &&
-		!process.env[HANDOFF_GUARD_ENV] &&
-		(configRef?.tmux.handoff ?? "ask") !== "never"
-	);
-}
-
-function runTmuxHandoffInner(ctx: ExtensionContext, config: SubagentsConfig): void {
-	const sessionName = config.tmux.sessionName;
-	// Prefer the explicit session file (deterministic continuation) over
-	// "most recent session in cwd" — the latter can be a stale/foreign session.
-	let sessionCommand = config.tmux.sessionCommand;
-	const sessionFile = ctx.sessionManager.getSessionFile();
-	if (sessionFile && existsSync(sessionFile)) {
-		sessionCommand = `pi --session ${quote(sessionFile)}`;
-	}
-	// tmux вызывается СИНХРОННО до shutdown pi: у detached spawn провал
-	// new-session был невидим (child.on("error") глушён, sleep 0.3 до exec),
-	// и пользователь терял сессию с обещанием «session continues».
-	try {
-		execFileSync("env", [`${HANDOFF_GUARD_ENV}=1`, "tmux", "new-session", "-d", "-A", "-s", sessionName, sessionCommand], { stdio: "inherit" });
-	} catch (err) {
-		ctx.ui.notify(`subagents: tmux handoff failed: ${(err as Error).message}`, "error");
-		return;
-	}
-	ctx.ui.notify("Restarting pi inside tmux — the session continues...", "info");
-	ctx.shutdown();
-}
-
-/** Seam для тестов: config передаётся явно, по умолчанию — живой configRef. */
-export function runTmuxHandoff(ctx: ExtensionContext, config?: SubagentsConfig): void {
-	const cfg = config ?? configRef;
-	if (!cfg) return;
-	runTmuxHandoffInner(ctx, cfg);
-}
-
-async function maybeHandoff(ctx: ExtensionContext): Promise<void> {
-	// yolo: никто не ответит на вопрос «перезапустить ли pi в tmux» — не спрашиваем
-	// и сами в tmux не переезжаем (см. extensions/yolo).
-	if (isYolo()) return;
-	if (!handoffPossible(ctx)) return;
-	const config = configRef!;
-	if (config.tmux.handoff === "auto") {
-		runTmuxHandoff(ctx);
-		return;
-	}
-	const choice = await ctx.ui.select(
-		"Subagents: pi runs outside tmux",
-		[
-			`Restart pi inside tmux (session continues, attach: tmux a -t ${config.tmux.sessionName})`,
-			"Not now",
-			"Never ask again",
-		],
-	).catch(() => undefined);
-	if (choice?.startsWith("Restart")) {
-		runTmuxHandoff(ctx);
-	} else if (choice?.startsWith("Never")) {
-		if (persistHandoffPreference("never")) {
-			ctx.ui.notify("subagents: tmux handoff disabled (tmux.handoff: never in ~/.pi/agent/subagents.json)", "info");
-		}
-	}
-}
+// startWatch/updateWidget живут здесь (watch-таймер — состояние entry), spawn.ts
+// зовёт их через хуки: так spawn не импортирует index (цикл без сайд-эффектов).
+setSpawnHooks({ startWatch, updateWidget });
 
 // ── /subagents doctor ──
-
-export interface DoctorCheck {
-	name: string;
-	ok: boolean;
-	warn?: boolean;
-	detail?: string;
-}
-
-export function renderDoctorReport(checks: DoctorCheck[]): string {
-	return checks
-		.map((c) => {
-			const mark = c.ok ? "✓" : c.warn ? "!" : "✗";
-			return `${mark} ${c.name}${c.detail ? ` — ${c.detail}` : ""}`;
-		})
-		.join("\n");
-}
 
 export async function collectDoctor(opts: { cwd?: string } = {}): Promise<DoctorCheck[]> {
 	const checks: DoctorCheck[] = [];
@@ -1148,9 +282,9 @@ export async function collectDoctor(opts: { cwd?: string } = {}): Promise<Doctor
 		detail: disabled ? "PI_SUBAGENTS_DISABLED=1 or --subagents-disabled" : "enabled",
 	});
 
-	const ctx = latestCtx;
+ 	const ctx = getCtx();
 	const cwd = opts.cwd ?? ctx?.cwd;
-	const config = cwd ? configRef ?? loadConfig({ cwd, projectTrusted: ctx?.isProjectTrusted() ?? false }) : undefined;
+	const config = cwd ? getConfig() ?? loadConfig({ cwd, projectTrusted: ctx?.isProjectTrusted() ?? false }) : undefined;
 	const sources = [globalConfigPath(), cwd ? projectConfigPath(cwd) : undefined].filter(
 		(p): p is string => typeof p === "string" && existsSync(p),
 	);
@@ -1192,10 +326,8 @@ export async function collectDoctor(opts: { cwd?: string } = {}): Promise<Doctor
 
 // ── extension entrypoint ──
 
-let piRef: ExtensionAPI | undefined;
-
 export default function subagentsExtension(pi: ExtensionAPI): void {
-	piRef = pi;
+	setPi(pi);
 
 	// Child sessions never get parent tools (recursion guard) — unless their
 	// agent definition opted into recursive spawning (PI_SUBAGENTS_SPAWNING=1,
@@ -1205,19 +337,19 @@ export default function subagentsExtension(pi: ExtensionAPI): void {
 	pi.registerFlag("subagents-disabled", { description: "Disable the subagents extension for this run.", type: "boolean", default: false });
 
 	pi.on("session_start", (_event, ctx) => {
-		latestCtx = ctx;
+		setCtx(ctx);
 		refreshConfig();
 		// Панели переживают reload (см. closesSurfacesOnShutdown), а running —
 		// reload модуля через globalThis-стейдж: возвращаем их под наблюдение.
 		if ([...running.values()].some((r) => !r.finished)) {
-			lastWidgetJson = ""; // виджет снесён разрывом сессии — перерисовать принудительно
+			invalidateWidget(); // виджет снесён разрывом сессии — перерисовать принудительно
 			startWatch();
 			updateWidget();
 		}
 		void maybeHandoff(ctx); // watch стартует при первом spawn (см. startWatch)
 		// Следы прошлых прогонов убираем сразу при старте сессии: дети могут так и не появиться,
 		// а таймер watchа без детей не крутится (см. watchTick / stopWatch).
-		void sweepOrphanPanes().catch(() => {});
+		void sweepOrphans().catch(() => {});
 	});
 
 	pi.on("session_shutdown", (event) => {
@@ -1327,7 +459,7 @@ export default function subagentsExtension(pi: ExtensionAPI): void {
 			"List available sub-agent definitions (project .pi/agents/*.md, global ~/.pi/agent/agents/*.md, and bundled planner/scout/worker/reviewer) with their defaults. Read-only discovery tool — call it before spawn_agent when you are unsure which agent fits.",
 		parameters: Type.Object({}),
 		async execute() {
-			const ctx = latestCtx;
+			const ctx = getCtx();
 			const defs = ctx ? discoverAgents(ctx.cwd) : [];
 			if (defs.length === 0) {
 				return {
@@ -1379,7 +511,7 @@ export default function subagentsExtension(pi: ExtensionAPI): void {
 				return { content: [{ type: "text", text: `Interrupt failed: ${(err as Error).message}` }], details: td({ error: (err as Error).message }) };
 			}
 			match.stallPingSent = false;
-			latestCtx?.ui.notify(`subagents: ${match.name} interrupted (turn cancelled)`, "info");
+			getCtx()?.ui.notify(`subagents: ${match.name} interrupted (turn cancelled)`, "info");
 			return { content: [{ type: "text", text: `Interrupted "${match.name}" — its session is still alive and waiting.` }], details: td({ status: "interrupted", id: match.id }) };
 		},
 	});
@@ -1402,10 +534,10 @@ export default function subagentsExtension(pi: ExtensionAPI): void {
 			if (!existsSync(sessionPath)) {
 				return { content: [{ type: "text", text: `Session file not found: ${sessionPath}` }], details: td({ error: "no-session-file" }) };
 			}
-			const ctx = latestCtx;
+			const ctx = getCtx();
 			if (!ctx) return { content: [{ type: "text", text: "Not ready." }], details: td({ error: "not-ready" }) };
 
-			const cfg = configRef ?? (configRef = loadConfig({ cwd: ctx.cwd, projectTrusted: ctx.isProjectTrusted() }));
+			const cfg = getConfig() ?? ensureConfig(ctx);
 			const liveCount = [...running.values()].filter((x) => !x.finished).length;
 			if (liveCount >= cfg.limits.maxConcurrent) {
 				return { content: [{ type: "text", text: `Concurrency limit reached (${cfg.limits.maxConcurrent}). Wait for a sub-agent to finish.` }], details: td({ error: "limit" }) };
@@ -1475,12 +607,12 @@ export default function subagentsExtension(pi: ExtensionAPI): void {
 				childSessionFile: sessionPath,
 				resumeMessage: message,
 				autoExit: r.autoExit,
-				childExtensions: configRef?.child?.extensions,
+				childExtensions: getConfig()?.child?.extensions,
 			});
 			writeFileSync(r.launchScript, script, "utf8");
 
 			try {
-				await waitForShellReady(ensureBackend(), surface, configRef?.tmux.shellReadyMs ?? 700);
+				await waitForShellReady(ensureBackend(), surface, getConfig()?.tmux.shellReadyMs ?? 700);
 				await ensureBackend().sendCommand(surface, r.launchScript);
 			} catch (err) {
 				running.delete(id);
@@ -1555,7 +687,7 @@ export default function subagentsExtension(pi: ExtensionAPI): void {
 			}
 			const checks = await collectDoctor();
 			const failed = checks.filter((c) => !c.ok).length;
-			piRef?.sendMessage({
+			getPi()?.sendMessage({
 				customType: REPORT_CUSTOM_TYPE,
 				content: `subagents doctor\n${renderDoctorReport(checks)}`,
 				display: true,
@@ -1696,3 +828,37 @@ function basenameSafe(file: string): string {
 	const base = file.split("/").pop() ?? file;
 	return base.length > 24 ? `…${base.slice(-24)}` : base;
 }
+
+// ── совместимость внешнего API модуля ──
+// Тесты (test/subagents*.test.mjs, *-live.mjs) и сторонние модули импортируют
+// эти имена с путя расширения; после разбиения они живут в подмодулях.
+export {
+	buildLaunchScript,
+	isDisabledFlag,
+	spawnAgentInternal,
+	waitForShellReady,
+	type SpawnOutcome,
+	type SpawnParams,
+} from "./spawn.ts";
+export { classifyPhase, nextStallAction, shouldCheckSentinel } from "./watch.ts";
+export {
+	dropPaneRecord,
+	isShellCmd,
+	ORPHAN_GRACE_MS,
+	orphanCandidate,
+	paneRecordFile,
+	SHELL_COMMANDS,
+	sweepPaneRecords,
+	SWEEP_MAX_CLOSES,
+	trailPointsToForeignPane,
+	writePaneRecord,
+} from "./orphans.ts";
+export {
+	findStaleResumedEntry,
+	readExitSidecar,
+	resultText,
+	unlinkExitSidecar,
+} from "./completion.ts";
+export { renderDoctorReport, widgetLines, type DoctorCheck } from "./render.ts";
+export { closesSurfacesOnShutdown, runTmuxHandoff } from "./handoff.ts";
+export { EXIT_SENTINEL_RE } from "./prompts.ts";
