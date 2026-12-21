@@ -21,6 +21,7 @@
 | [subagents](extensions/subagents/) | Асинхронные подагенты в tmux со стиром результата, resume и interrupt | `/spawn`, `/subagents`, `/iterate`, `/plan`, `--subagents-disabled` (нужен tmux) |
 | [sandbox](extensions/sandbox/) | Пер-командная изоляция bash (bwrap / sandbox-exec), fail-closed | `/sandbox status\|on <dev\|untrusted\|vm\|off>\|test\|forget`, `--sandbox-level`, файл `.sandbox` в проекте |
 | [gen-speed](extensions/gen-speed/) | Бейдж скорости генерации и TTFT | всегда включено |
+| [toolcall-heal](extensions/toolcall-heal/) | Автоповтор вызова инструмента, испорченного tool-call парсером сервера модели (vLLM) | всегда включено |
 
 Порядок строк — порядок загрузки, он значим (см. [Порядок загрузок](#порядок-загрузок)).
 Подробности — в README каждого расширения (ссылка в таблице) и в разделах ниже.
@@ -192,6 +193,7 @@ pi update --extensions   # обновить пакеты (подтянет ак�
 | sandbox | `extensions/sandbox/*` |
 | subagents | `extensions/subagents/*` |
 | gen-speed | `extensions/gen-speed/*` |
+| toolcall-heal | `extensions/toolcall-heal/*` |
 
 Далее — пример для каждого (глобальные настройки `~/.pi/agent/settings.json`).
 
@@ -577,6 +579,8 @@ extensions/
     index.ts                  # per-command sandbox (bwrap / sandbox-exec)
   gen-speed/
     index.ts                  # бейдж скорости генерации токенов + TTFT (ctx.ui.setStatus)
+  toolcall-heal/
+    index.ts                  # автоповтор вызова при поломке tool-call парсера сервера (agent_end)
   subagents/
     index.ts                  # родитель: инструменты, watch, виджет, steer, handoff
     child.ts                  # дочернее: agent_done/agent_ping, снапшоты активности
