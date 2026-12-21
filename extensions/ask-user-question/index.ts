@@ -284,19 +284,80 @@ function buildResult(question: string, context: string | undefined, mode: AskUse
 	};
 }
 
+/**
+ * Маркер «интерактив недоступен»: в RPC-режиме `ctx.hasUI === true`, но
+ * `ctx.ui.custom` фабрикy не вызывает и возвращает undefined / Promise<undefined>
+ * (docs pi: «custom() returns undefined»). Возвращаем его вместо `null`/`undefined`, чтобы
+ * execute отдал unavailableResult, а не cancelledResult.
+ */
+const UI_UNAVAILABLE = Symbol("ask-user-question-unavailable");
+
+type PopupOutcome<T> = T | null | undefined | typeof UI_UNAVAILABLE;
+
+/**
+ * Обёртка над `ctx.ui.custom`: 
+ * - сохраняет `done` из factory-колбэка и по abort сигнала закрывает попап (done с
+ *   защитой от двойного вызова) — сам `showExtensionCustom` signal не принимает, без
+ *   этого abort оставлял осиротевший попап и висящий UI-лок;
+ * - ловит RPC-случай, когда custom вернул не-промис или резолвнул undefined,
+ *   ни разу не вызвав фабрику, — это недоступность, а не отмена.
+ */
+function runGuardedPopup<T>(
+	ctx: any,
+	signal: AbortSignal | undefined,
+	factory: (tui: any, theme: any, kb: any, done: (result: T | null) => void) => any,
+): Promise<PopupOutcome<T>> {
+	let factoryRan = false;
+	let popupDone: ((result: T | null | undefined) => void) | undefined;
+	let closed = false;
+	let onAbort: (() => void) | undefined;
+	const guard = (result: T | null | undefined) => {
+		if (closed) return;
+		closed = true;
+		if (signal && onAbort) signal.removeEventListener("abort", onAbort);
+		popupDone?.(result);
+	};
+
+	const customPromise = ctx.ui.custom((tui: any, theme: any, kb: any, done: (result: T | null) => void) => {
+		factoryRan = true;
+		popupDone = done;
+		// компонент получает guard вместо pi-овского close: обычный выбор и abort идут через
+		// один вход с защитой от двойного вызова
+		return factory(tui, theme, kb, guard);
+	});
+
+	// RPC: custom вернул не-промис (undefined) — фабрика не запускалась, интерактив недоступен.
+	if (!customPromise || typeof (customPromise as PromiseLike<T>).then !== "function") {
+		return Promise.resolve(UI_UNAVAILABLE);
+	}
+
+	if (signal) {
+		onAbort = () => guard(undefined);
+		if (signal.aborted) onAbort();
+		else signal.addEventListener("abort", onAbort, { once: true });
+	}
+
+	return (customPromise as Promise<T | null | undefined>).then((value) => {
+		// RPC: обёртка withUIPrompt вернула Promise<undefined>, фабрику так и не дёрнули.
+		if (value === undefined && !factoryRan) return UI_UNAVAILABLE;
+		return value;
+	});
+}
+
 async function askSingleChoice(
 	ctx: any,
 	question: string,
 	context: string | undefined,
 	options: AskOption[],
-): Promise<AskAnswer | null> {
+	signal: AbortSignal | undefined,
+): Promise<PopupOutcome<AskAnswer>> {
 	const otherLabel = getOtherLabel(options);
 	const allOptions: DisplayOption[] = [
 		...options.map((option, index) => ({ ...option, id: `option:${index}`, index: index + 1 })),
 		{ id: "other", label: otherLabel, value: "__other__", isOther: true },
 	];
 
-	return ctx.ui.custom<AskAnswer | null>((tui: any, theme: any, _kb: any, done: (result: AskAnswer | null) => void) => {
+	return runGuardedPopup<AskAnswer>(ctx, signal, (tui: any, theme: any, _kb: any, done: (result: AskAnswer | null) => void) => {
 		let optionIndex = 0;
 		let editMode = false;
 		let cachedLines: string[] | undefined;
@@ -438,7 +499,8 @@ async function askMultiChoice(
 	question: string,
 	context: string | undefined,
 	options: AskOption[],
-): Promise<AskAnswer[] | null> {
+	signal: AbortSignal | undefined,
+): Promise<PopupOutcome<AskAnswer[]>> {
 	const otherLabel = getOtherLabel(options);
 	const choiceItems: DisplayOption[] = options.map((option, index) => ({
 		...option,
@@ -454,7 +516,7 @@ async function askMultiChoice(
 	];
 	const allItems: DisplayOption[] = [...listItems, submitItem];
 
-	return ctx.ui.custom<AskAnswer[] | null>((tui: any, theme: any, _kb: any, done: (result: AskAnswer[] | null) => void) => {
+	return runGuardedPopup<AskAnswer[]>(ctx, signal, (tui: any, theme: any, _kb: any, done: (result: AskAnswer[] | null) => void) => {
 		let optionIndex = 0;
 		let editMode = false;
 		let cachedLines: string[] | undefined;
@@ -724,6 +786,10 @@ export default function askUserQuestion(pi: ExtensionAPI) {
 
 			return withUILock(async () => {
 				if (mode === "text") {
+					// editor НЕ проходит через ctx.ui.custom: у ctx.ui.editor нет done-хэндла и
+					// публичного способа закрыть его из расширения (docs pi: editor(title, prefill)),
+					// поэтому при abort спасает только withAbort — он резолвит undefined и отпускает
+					// UI-лок; само текстовое окно доращивает pi ( Esc или submit ).
 					const editorTitle = context ? `${params.question}\n\n${context}` : params.question;
 					const answer = await withAbort(ctx.ui.editor(editorTitle), signal);
 					if (answer === undefined) {
@@ -735,14 +801,20 @@ export default function askUserQuestion(pi: ExtensionAPI) {
 				}
 
 				if (mode === "single-select") {
-					const answer = await withAbort(askSingleChoice(ctx, params.question, context, options), signal);
+					const answer = await withAbort(askSingleChoice(ctx, params.question, context, options, signal), signal);
+					if (answer === UI_UNAVAILABLE) {
+						return unavailableResult(params.question, mode, "ask_user_question требует интерактивный режим (UI)", context);
+					}
 					if (!answer) {
 						return cancelledResult(params.question, mode, context);
 					}
 					return buildResult(params.question, context, mode, [answer]);
 				}
 
-				const answers = await withAbort(askMultiChoice(ctx, params.question, context, options), signal);
+				const answers = await withAbort(askMultiChoice(ctx, params.question, context, options, signal), signal);
+				if (answers === UI_UNAVAILABLE) {
+					return unavailableResult(params.question, mode, "ask_user_question требует интерактивный режим (UI)", context);
+				}
 				if (!answers) {
 					return cancelledResult(params.question, mode, context);
 				}

@@ -198,6 +198,60 @@ await check("мультивыбор в коротком окне: «Отправ
 	ctx.close();
 });
 
+// --- Баг 1: abort хода обязан ЗАКРЫТЬ открытый попап (done вызван), а не оставить осиротевший ---
+await check("abort посреди открытого попапа закрывает компонент (done вызван)", async () => {
+	const ac = new AbortController();
+	const rows = 12;
+	let doneArg = "NOT_CALLED";
+	let doneCalled = false;
+	let popupValue = "PENDING";
+	const ctx = makeCtx();
+	// проксируем фабрику: запоминаем переданный pi `done` (4-й аргумент) и оборачиваем его
+	ctx.ui.custom = (factory) =>
+		new Promise((resolve) => {
+			const done = (r) => {
+				doneCalled = true;
+				doneArg = r;
+				popupValue = r;
+				resolve(r);
+			};
+			ctx.popup = factory({ terminal: { rows, columns: 60 }, requestRender() {} }, theme, null, done);
+		});
+
+	const pending = pi.tool.execute("b1", Q, ac.signal, undefined, ctx);
+	await settle();
+	if (!ctx.popup) throw new Error("попап не открылся");
+	ac.abort();
+	const r = await Promise.race([
+		pending,
+		new Promise((_, rej) => setTimeout(() => rej(new Error("висит: execute не завершился после abort")), 2000)),
+	]);
+	if (!doneCalled) throw new Error("done не вызван: осиротевший попап остался на экране");
+	if (doneArg !== undefined) throw new Error("попап закрыт не с undefined: " + JSON.stringify(doneArg));
+	// попап-промис резолвится undefined
+	if (popupValue !== undefined) throw new Error("попап не резолвнулся undefined: " + JSON.stringify(popupValue));
+	if (!JSON.stringify(details(r)).includes("cancelled")) throw new Error("не cancelled: " + JSON.stringify(r?.details));
+});
+
+// --- Баг 2: RPC-режим — ctx.ui.custom возвращает undefined вместо промиса → unavailable, не cancelled ---
+await check("RPC: ui.custom вернул не-промис (undefined) → unavailable, не cancelled", async () => {
+	const ctx = makeCtx({ ui: true });
+	ctx.ui.custom = () => undefined; // как в RPC: custom() возвращает undefined, фабрика не вызывается
+	const r = await pi.tool.execute("b2", Q, undefined, undefined, ctx);
+	const d = JSON.stringify(r?.details);
+	if (!d.includes("unavailable")) throw new Error("не unavailable: " + d);
+	if (d.includes("cancelled")) throw new Error("отчёт отмене вместо недоступности: " + d);
+});
+
+await check("RPC: ui.custom вернул Promise<undefined> (обёртка withUIPrompt) → unavailable", async () => {
+	const ctx = makeCtx({ ui: true });
+	// реальная обёртка pi: run().finally(finish) → промис, фабрика не дёргается, резолв undefined
+	ctx.ui.custom = () => Promise.resolve(undefined);
+	const r = await pi.tool.execute("b3", Q, undefined, undefined, ctx);
+	const d = JSON.stringify(r?.details);
+	if (!d.includes("unavailable")) throw new Error("не unavailable: " + d);
+});
+
 // prepareArguments: квантованная модель шлёт options строкой/фрагментами — чиним до валидации
 await check("prepareArguments: options-JSON-строка починен в массив", () => {
 	const out = pi.tool.prepareArguments({ question: "Q", options: '[{"label":"A"},{"description":"о","label":"B"}]' });

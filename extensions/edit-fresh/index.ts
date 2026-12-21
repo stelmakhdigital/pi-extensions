@@ -2,6 +2,7 @@ import type { ExtensionAPI, ExtensionContext, ToolCallEvent, ToolCallEventResult
 import { isToolCallEventType } from "@earendil-works/pi-coding-agent";
 import * as fs from "node:fs";
 import { isYolo, onYoloChange } from "../yolo-mode.ts";
+import { shouldResetGuards } from "../guard-state.ts";
 import { resolvePath } from "../paths.ts";
 
 /**
@@ -269,8 +270,11 @@ export default function (pi: ExtensionAPI) {
 	if (!disabled) {
 		pi.on("tool_call", onToolCall);
 		pi.on("tool_result", onToolResult);
-		pi.on("session_start", async (_event, ctx) => {
+		pi.on("session_start", async (event, ctx) => {
 			lastCtx = ctx;
+			// Новая сессия — «читали ли файл в этой сессии» начинается заново:
+			// без сброса после /new edit проходит по файлам, прочитанным в прежней.
+			if (shouldResetGuards(event, ctx)) fresh.clear();
 			badge(ctx);
 		});
 		// Бейдж «edit-fresh» не должен врать, что защита стоит, когда её сняли.

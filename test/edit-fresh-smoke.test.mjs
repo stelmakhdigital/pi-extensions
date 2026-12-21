@@ -63,6 +63,7 @@ const pi = makePi();
 editFresh.default(pi);
 const onCall = pi.handlers.tool_call;
 const onResult = pi.handlers.tool_result;
+const onStart = pi.handlers.session_start;
 const ctx = makeCtx(cwd);
 
 const editCall = () => onCall({ type: "tool_call", toolName: "edit", toolCallId: "t", input: { path: "a.txt", edits: [] } }, ctx);
@@ -262,5 +263,37 @@ const touchExternal = () => utimesSync(file, new Date(), new Date(Date.now() + 5
 }
 
 rmSync(base, { recursive: true, force: true });
+
+// Новая сессия (/new): «читали ли в этой сессии» начинается заново.
+{
+	const base3 = join(tmpdir(), `pi-edit-fresh-new-${process.pid}`);
+	const cwd3 = join(base3, "p");
+	mkdirSync(cwd3, { recursive: true });
+	writeFileSync(join(cwd3, "b.txt"), "x\n");
+	await check("после session_start{new} edit без нового read блокируется", async () => {
+		const pi3 = makePi();
+		editFresh.default(pi3);
+		const c3 = makeCtx(cwd3);
+		await pi3.handlers.tool_call({ type: "tool_call", toolName: "read", toolCallId: "r1", input: { path: "b.txt" } }, c3);
+		await pi3.handlers.tool_result({ type: "tool_result", toolName: "read", toolCallId: "r1", input: { path: "b.txt" }, content: [], isError: false }, c3);
+		const okEdit = await pi3.handlers.tool_call({ type: "tool_call", toolName: "edit", toolCallId: "e1", input: { path: "b.txt", edits: [] } }, c3);
+		if (okEdit !== undefined) throw new Error("после read edit обязан проходить: " + JSON.stringify(okEdit));
+		await pi3.handlers.session_start({ type: "session_start", reason: "new" }, c3);
+		const res = await pi3.handlers.tool_call({ type: "tool_call", toolName: "edit", toolCallId: "e2", input: { path: "b.txt", edits: [] } }, c3);
+		if (!res?.block || !res.reason.includes("edit-fresh")) throw new Error("после /new edit прошёл без блока: " + JSON.stringify(res));
+	});
+	await check("session_start{resume} состояние read НЕ сбрасывает", async () => {
+		const pi4 = makePi();
+		editFresh.default(pi4);
+		const c4 = makeCtx(cwd3);
+		await pi4.handlers.tool_call({ type: "tool_call", toolName: "read", toolCallId: "r1", input: { path: "b.txt" } }, c4);
+		await pi4.handlers.tool_result({ type: "tool_result", toolName: "read", toolCallId: "r1", input: { path: "b.txt" }, content: [], isError: false }, c4);
+		await pi4.handlers.session_start({ type: "session_start", reason: "resume" }, c4);
+		const res = await pi4.handlers.tool_call({ type: "tool_call", toolName: "edit", toolCallId: "e1", input: { path: "b.txt", edits: [] } }, c4);
+		if (res !== undefined) throw new Error("resume не должен сбрасывать свежесть: " + JSON.stringify(res));
+	});
+	rmSync(base3, { recursive: true, force: true });
+}
+
 console.log(results.join("\n"));
 if (results.some((r) => r.startsWith("FAIL"))) process.exit(1);

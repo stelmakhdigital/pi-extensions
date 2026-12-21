@@ -35,20 +35,29 @@ const NOTE =
 export default function (pi: ExtensionAPI) {
 	let recoveries = 0;
 
+	// Счётчик попыток — на сессию: новая сессия обязана стартовать с включённым
+	// самолечением, а не с выключенным после двух неудач прежней.
+	pi.on("session_start", async () => {
+		recoveries = 0;
+	});
+
 	pi.on("agent_end", async (event, ctx) => {
 		const messages = ((event as { messages?: unknown[] }).messages ?? []) as AssistantMessage[];
+		// Проверяем ПОСЛЕДНЕЕ assistant-сообщение хода (как обещано в README):
+		// «сдохшее» сообщение, после которого есть ответ, — ход уже вылечился сам,
+		// повтор вызова был бы ложным heal.
+		const last = [...messages].reverse().find((m) => m && m.role === "assistant");
 		let corrupt: string | null = null;
-		for (const m of messages) {
-			if (!m || m.role !== "assistant") continue;
-			if (m.stopReason === "error" && m.errorMessage && PARSER_ERROR.test(m.errorMessage)) {
-				corrupt = m.errorMessage;
-				break;
-			}
-			if (m.stopReason === "stop") {
-				const blocks = m.content ?? [];
-				if (blocks.some((b) => b.type === "toolCall")) continue; // реальный вызов был — ломать нечего
-				const text = blocks.filter((b) => b.type === "text").map((b) => (b as { text: string }).text).join("\n");
-				if (LEAKED_MARKUP.test(text)) corrupt = "leaked tool-call markup";
+		if (last) {
+			if (last.stopReason === "error" && last.errorMessage && PARSER_ERROR.test(last.errorMessage)) {
+				corrupt = last.errorMessage;
+			} else if (last.stopReason === "stop") {
+				const blocks = last.content ?? [];
+				if (!blocks.some((b) => b.type === "toolCall")) {
+					// реального вызова не было — иначе ломать нечего
+					const text = blocks.filter((b) => b.type === "text").map((b) => (b as { text: string }).text).join("\n");
+					if (LEAKED_MARKUP.test(text)) corrupt = "leaked tool-call markup";
+				}
 			}
 		}
 		if (!corrupt) {
