@@ -11,6 +11,14 @@
  * ребёнка с cmd=bash. Контрольная панель той же формы (bash + живой потомок), но НЕ в
  * running, обязана быть закрыта в том же свипе — иначе прогон ничего не доказывает.
  *
+ * Фаза 2 добирает обещание из комментария фикса («мёртвых опекаемых ловит crash-путь/
+ * sentinel в watchTick, уборщик им не нужен»): живой потомок убивается, `.exit`-сайдкар
+ * НЕ записан, в панели остаётся только `echo __SUBAGENT_EXIT_$?`. Родитель обязан поймать
+ * это sentinel-сканом, уведомить и доставить итог в сессию. Дальше — зафиксированный
+ * контракт: при дефолтном cleanup.keepOnError finishSubagent панель СОХРАНЯЕТ и след не
+ * снимает, а без живых детей таймер стоит (stopWatch), так что в простое панель живёт и
+ * забирает её ближайший свип. «Посмотри, что упало» надо успеть до следующего спавна.
+ *
  * Фейковый «pi» — shell-функция из BASH_ENV (её наследует bash в новой панели), которая
  * живёт как потомок bash: дешёвый живой child вместо настоящих токенов модели.
  * Приватный tmux-сервер (-L), чужие сессии не видны и не трогаются.
@@ -48,11 +56,12 @@ const kids = (pid) => {
 	catch { return []; }
 };
 const comm = (pid) => {
-	try { return execFileSync("ps", ["-p", String(pid), "-o", "comm="], { encoding: "utf8" }).trim(); }
-	catch { return ""; }
+	try { return execFileSync("ps", ["-p", String(pid), "-o", "comm="], { encoding: "utf8" }).trim(); } catch { return ""; }
 };
+const descendants = (pid) => kids(pid).flatMap((c) => kids(c).length ? [c, ...descendants(c)] : [c]);
+const pidWithComm = (pid, name) => descendants(pid).find((p) => comm(p) === name);
 /** Живой процесс нужного имени где-то в дереве панели (ребёнок bash, а не сам bash). */
-const liveUnder = (panePid, name) => kids(panePid).some((c) => comm(c) === name || kids(c).some((g) => comm(g) === name));
+const liveUnder = (panePid, name) => pidWithComm(panePid, name) !== undefined;
 
 let fail = 0;
 const log = (...a) => console.log(...a);
@@ -76,7 +85,13 @@ writeFileSync(envFile, 'pi() { sleep 300; }\n', "utf8");
 const ctlScript = join(fix, "ctl.launch.sh");
 writeFileSync(ctlScript, "#!/bin/bash\npi --session ctl\n", "utf8");
 
-const pi = new Proxy({ handlers: {}, on: (e, f) => { pi.handlers[e] = f; }, getFlag: () => false }, { get: (t, k) => (k in t ? t[k] : () => {}) });
+// Все обращения к расширению мимо реестра хендлеров (pi.sendMessage — доставка результата
+// в родительскую сессию) пишутся в sent: на них и проверяем, что sentinel-путь доставил итог.
+const sent = [];
+const pi = new Proxy(
+	{ handlers: {}, on: (e, f) => { pi.handlers[e] = f; }, getFlag: () => false },
+	{ get: (t, k) => (k in t ? t[k] : (a, b) => { sent.push({ m: String(k), a, b }); }) },
+);
 const notes = [];
 const mkCtx = () => ({
 	cwd: REPO, isProjectTrusted: () => true, hasUI: false, mode: "print",
@@ -144,6 +159,49 @@ async function main() {
 	ck(!paneAlive(ctl), `контрольная панель ${ctl} без опеки закрыта — свип в этом прогоне работал`);
 	ck(!existsSync(join(dir, "ctl-abc123.pane")), "её след снят");
 	ck(notes.some((n) => n.includes("закрыл панель") && n.includes(ctl)), `уведомление о закрытии контроля: ${notes.find((n) => n.includes(ctl)) ?? "нет ни одного"}`);
+
+	// ── фаза 2: ребёнок умер без сайдкара — sentinel в панели, опёка снята, панель не течёт ──
+	const deadPid = pidWithComm(panePidOf(child), "sleep");
+	const notesBefore = notes.length;
+	ck(!!deadPid, `дочерний «pi» найден и убит (pid ${deadPid}) — .exit-сайдкар не записан`);
+	if (deadPid) process.kill(Number(deadPid));
+	await sleep(1500);
+	const tail = T("capture-pane", "-p", "-t", child, "-S", "-30");
+	ck(/__SUBAGENT_EXIT_\d+/.test(tail), "в панели видно sentinel выхода: " + (tail.match(/__SUBAGENT_EXIT_\d+/)?.[0] ?? ""));
+	ck(paneCmd(child) === "zsh", `панель вернулась в shell (cmd=${paneCmd(child)}) — пока опёка не снята, уборщик обязан её щадить`);
+
+	// Родитель обязан сам заметить смерть sentinel-сканом (раз в 5 тиков) и снять опёку.
+	let finishedNote = false, steered = false;
+	for (let i = 0; i < 30; i++) {
+		finishedNote = notes.slice(notesBefore).some((n) => n.includes("failed") || n.includes("finished"));
+		steered = sent.some((c) => c.m === "sendMessage" && c.b?.deliverAs === "steer");
+		if (finishedNote && steered) break;
+		await sleep(2000);
+	}
+	ck(finishedNote, `родитель сам понял о смерти: ${notes.slice(notesBefore).filter((n) => /failed|finished/.test(n)).join(" | ")}`);
+	ck(steered, "итог доставлен в родительскую сессию (pi.sendMessage, deliverAs: steer)");
+
+	// Контракт (решение 2026-12-21): уборщик главнее keepOnError. finishSubagent при
+	// keepOnError (дефолт cleanup.keepOnError=true) панель НЕ закрывает и след НЕ снимает,
+	// а периодического подбора больше нет: без живых детей watchTick останавливает таймер
+	// (stopWatch). Значит в простое панель живёт, а заберёт её ближайший свип — здесь
+	// принудительный session_start тем же ctx (в живой сессии это следующий спавн).
+	// Именно поэтому «посмотри, что упало» надо успеть до следующего спавна.
+	ck(paneAlive(child), `панель сохранена (keepOnError) и подбора в простое нет: ${child} жива`);
+	ck(existsSync(join(dir, childTrail)), `след до свипа цел: ${childTrail}`);
+	await pi.handlers.session_start({}, mkCtx());
+	let swept = false, trailGone = false;
+	for (let i = 0; i < 10; i++) {
+		swept = !paneAlive(child);
+		trailGone = !existsSync(join(dir, childTrail));
+		if (swept && trailGone) break;
+		await sleep(1000);
+	}
+	ck(swept, `ближайший свип забрал панель умершего ребёнка (${child}) — иначе она текла бы вечно`);
+	ck(trailGone, `след снят: ${childTrail}`);
+	// notify идёт из .then() после capture-pane — давай доставке долететь
+	await sleep(700);
+	ck(notes.some((n) => new RegExp(`\u0437\u0430\u043a\u0440\u044b\u043b \u043f\u0430\u043d\u0435\u043b\u044c ${child}[ (]`).test(n)), `уведомление о закрытии ребёнка: ${notes.filter((n) => n.includes("\u0437\u0430\u043a\u0440\u044b\u043b \u043f\u0430\u043d\u0435\u043b\u044c")).join(" | ")}`);
 	log(fail ? `FAIL-ов: ${fail}` : "всё зелёное");
 }
 
