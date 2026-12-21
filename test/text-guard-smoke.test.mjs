@@ -240,6 +240,9 @@ const MD = "doc.md";
 	});
 
 	await check("--text-guard-off: сессия стартует выключенной, секции стиля нет", async () => {
+		// Пин состояния: предыдущий блок переключил /text-guard в strict и записал
+		// это в guard-state.json; новый factory читает файл на старте (AGENTS.md).
+		writeFileSync(join(guardAgentDir, "guard-state.json"), "{}");
 		const piOff = makePi({ "text-guard-off": true });
 		textGuard.default(piOff);
 		const ctxOff = makeCtx(cwd);

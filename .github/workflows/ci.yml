@@ -51,3 +51,10 @@ jobs:
             tail -n 25 /tmp/test-output.log | sed 's/%/%25/g' | awk '{out = out $0 "%0A"} END {sub(/%0A$/, "", out); print "::error::" out}'
             exit "$code"
           fi
+      - name: Итог skip'ов
+        # sandbox-e2e и ui-e2е под continue-on-error могут не выполняться НИКОГДА
+        # и молча: печатаем в summary, сколько проверок проскочило на этом раннере.
+        if: always()
+        run: |
+          skips=$(grep -c '^skip' /tmp/test-output.log 2>/dev/null || true)
+          echo "Проверок проскочило (skip): ${skips:-?}" | tee -a "$GITHUB_STEP_SUMMARY"

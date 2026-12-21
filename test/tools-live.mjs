@@ -29,6 +29,14 @@ const EXT_ARGS = JSON.parse(readFileSync(join(REPO, "package.json"), "utf8"))
 const SOCK = `pi-tools-live-${process.pid}`;
 const PI_BIN = join(process.env.HOME || "", ".pi/agent/bin/pi");
 const MODEL = process.env.PI_LIVE_MODEL || "1cat/Qwen3.8-Flash-Next-NVFP4:off";
+// готовность ждём по РЕАЛЬНОЙ модели, а не по дефолту: с PI_LIVE_MODEL другой
+// модели кейсы вадились бы «pi не поднялся за 45s»
+const READY_RE = new RegExp(
+	[MODEL.split("/")[0], MODEL.split("/")[1]?.split(":")[0]]
+		.filter(Boolean)
+		.map((s) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"))
+		.join("|"),
+);
 const AGENT_REAL = join(process.env.HOME || "", ".pi/agent");
 
 try { execFileSync("tmux", ["-V"], { encoding: "utf8" }); }
@@ -44,7 +52,6 @@ mkdirSync(join(agentDir, "sessions"));
 writeFileSync(join(agentDir, "guard-state.json"), JSON.stringify({
 	"bash-guard": { disabled: false, rmAllowed: false },
 	"dir-guard": { disabled: false },
-	"edit-check": { enabled: true },
 	"text-guard": { mode: "warn", autofix: false },
 	"injection-guard": { mode: "label" },
 }));
@@ -105,7 +112,7 @@ async function caseRun(name, fn) {
 	if (process.argv[2] && !name.includes(process.argv[2])) return;
 	log(`\n== ${name}`);
 	launchPi();
-	const ready = await waitFor(/Qwen3\.8|1cat/, 45_000); // баннер/футер pi с моделью
+	const ready = await waitFor(READY_RE, 45_000); // баннер/футер pi с моделью
 	if (!ready) { ck(false, `${name}: pi не поднялся за 45s`); log(text().slice(-700)); return; }
 	// баннер печатается до готовности ввода: дать домонтироваться расширениям
 	await sleep(5000);

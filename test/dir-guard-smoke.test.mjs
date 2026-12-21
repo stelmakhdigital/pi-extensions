@@ -437,6 +437,7 @@ pinGuardState(false);
 }
 
 rmSync(base, { recursive: true, force: true });
+rmSync(guardAgentDir, { recursive: true, force: true });
 console.log(results.join("\n"));
 const failed = results.filter((r) => r.startsWith("FAIL"));
 process.exit(failed.length ? 1 : 0);

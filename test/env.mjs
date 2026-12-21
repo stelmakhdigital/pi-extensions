@@ -7,4 +7,12 @@
 export function isolateGuardEnv() {
 	delete process.env.PI_YOLO;
 	delete process.env.PI_SUBAGENT_DEPTH;
+	// ключи child-режима subagents: тест, запущенный из панели подагента, иначе
+	// получает поведение ребёнка (нет UI-регистрации, авто-выход).
+	for (const k of [
+		"PI_SUBAGENTS_CHILD_ID",
+		"PI_SUBAGENTS_ACTIVITY_FILE",
+		"PI_SUBAGENTS_SESSION_FILE",
+		"PI_SUBAGENTS_AUTO_EXIT",
+	]) delete process.env[k];
 }
