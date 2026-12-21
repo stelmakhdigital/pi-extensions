@@ -57,12 +57,23 @@ async function scenario() {
 			}
 			return false;
 		};
+		// cmd свежей панели несколько миллисекунд может быть пустым/-boot'овым —
+		// ждём разборка оболочки, иначе на нагрузке кейс флейкает «оболочка разобрана».
+		const waitShellParsed = async () => {
+			for (let i = 0; i < 30; i++) {
+				const p = (await backend.listPanes()).get(shell1);
+				if (p && !p.dead && isShellCmd(p.cmd)) return true;
+				await new Promise((r) => setTimeout(r, 100));
+			}
+			return false;
+		};
 
 		const backend = createTmuxBackend({
 			env: { TMUX: "1", TMUX_PANE: base },
 			runner: (args) => execFileSync("tmux", ["-L", SOCK, ...args], { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }),
 		});
 		assert(await waitDead(), "панель с remain-on-exit стала pane_dead");
+		assert(await waitShellParsed(), "оболочка в shell1 не разобрана как оболочка за 3 с");
 		const snap = await backend.listPanes();
 		assert(snap.size === 4, `на приватном сервере 4 панели, а ${snap.size}`);
 		assert([...snap.values()].every((p) => Number.isFinite(p.createdSec) && p.createdSec > 0),
