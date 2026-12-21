@@ -242,7 +242,7 @@ pi update --extensions   # обновить пакеты (подтянет ак�
 }
 ```
 
-Даст жёсткий блок read/write/edit/bash вне рабочей директории (CWD) и allowlist'а
+Даст жёсткий блок read/write/edit/find/grep/ls/bash вне рабочей директории (CWD) и allowlist'а
 (дефолт `$HOME/.pi`, плюс `--dir-guard-allow` и `.dir-guard.json` в CWD),
 блок файлов учётных данных сверх allowlist'а, команду `/dir-guard` и флаги
 `--dir-guard-disabled` / `--dir-guard-allow` / `--dir-guard-allow-secrets`.
@@ -316,10 +316,10 @@ pi update --extensions   # обновить пакеты (подтянет ак�
 
 Даст пер-командную песочницу для bash-команд агента: уровни `dev`/
 `untrusted` (bwrap на Linux, sandbox-exec на macOS), файл-маркер
-`.sandbox` в репо для автоматического включения, `/sandbox status|on|test`,
+`.sandbox` в репо для автоматического включения, `/sandbox status|on|test|forget`,
 бейдж в футере. Без песочницы команды агента не выполняются (fail-closed),
 если уровень включён, но бэкенд недоступен. Windows — только контейнерный
-режим (см. `sandbox/README.md`).
+режим (см. `extensions/sandbox/README.md`).
 
 ### Только subagents
 

@@ -6,8 +6,8 @@
 - `extensions/<name>/index.ts` — расширение (один файл + README.md, без per-extension манифестов/package.json)
 - `package.json` — корневой; регистрация расширений: `"pi": { "extensions": ["extensions/<name>/index.ts", ...], "skills": [...] }`
 - `test/<name>*.test.mjs` — самодостаточные smoke-скрипты (jiti + стаб `ExtensionAPI`): `npm test` прогоняет все, `node test/<файл>` — один
-- `skills/<name>/` — методички (`SKILL.md` + `references/`, у ui-review и polish-loop ещё
-  `scripts/`, у polish-loop `templates/`), регистрируются в `package.json` → `pi.skills`
+- `skills/<name>/` — методички (`SKILL.md` + `references/`, у ui-review, polish-loop и
+  session-insights ещё `scripts/`, у polish-loop `templates/`), регистрируются в `package.json` → `pi.skills`
 - `README.md` — одна таблица «все расширения» (что делает + чем включать/выключать);
   подробности — в README самого расширения (он ссылается из таблицы) и в тематических
   разделах ниже. Новое расширение — строка в таблицу, фильтр в «Установка по
@@ -38,7 +38,7 @@
 - Блокировка tool calls: `pi.on("tool_call", async (event, ctx) => { if (!isToolCallEventType("bash", event)) return; ... return { block: true, reason: "..." }; })`
 - Слэш-команда: `pi.registerCommand("name", { description, handler })`; CLI-флаги: `pi.registerFlag("--name-...")`.
 - Статус-иконка в футер: `ctx.ui.setStatus(" <name>", text)` — **ключ с пробелом в начале** (сортировка/обрезка футера). Выкл-бейдж: `theme.bg("toolErrorBg", theme.bold(theme.fg("error", " ⚠ XX OFF ")))`; сброс: `setStatus(key, undefined)`.
-- Toggle-состояние guard-расширений (bash-guard/dir-guard/text-guard/injection-guard) — персистентно: `extensions/guard-state.ts` → `<agentDir>/guard-state.json` (переживает /reload и перезапуск; в субагентах файл не читается — fail-safe).
+- Toggle-состояние guard-расширений (bash-guard/dir-guard/text-guard/injection-guard) — персистентно: `extensions/guard-state.ts` → `<agentDir>/guard-state.json` (переживает `/reload`, resume и `pi -c`; новая сессия с пустой историей сбрасывает к дефолтам; в субагентах файл не читается — fail-safe).
 - Общее состояние вне factory — модуль-синглтон (`extensions/yolo-mode.ts`, `extensions/untrusted.ts`, `extensions/sandbox-state.ts`): export-функции + подписчики, состояние в переменных модуля. Так guard'ы видят режим друг друга, не импортируя чужой index.ts.
 - Клавиши расширений (`pi.registerShortcut`): занятые pi ключи не трогать — регистрация
   даёт warning и забирает клавишу у built-in (например `ctrl+o` = app.tools.expand,
@@ -78,6 +78,10 @@
   без `.exit`: sentinel в панели, `steer`-доставка, и зафиксированный контракт `keepOnError`
   (панель сохранена, в простое подбор стоит, забирает ближайший свип). «pi» в дочерней панели —
   функция из `BASH_ENV`, живущая потомком bash: живой child без токенов модели.
+  Живой e2e инструментов — `test/tools-live.mjs` (тот же класс, вне `npm test`, ~15 минут):
+  настоящий pi + реальная модель (`PI_LIVE_MODEL`, по умолчанию 1cat/Qwen3.8…), клавиши в
+  диалоги ask_user_question/bash-guard/dir-guard/edit-fresh; агент-dir изолирован симлинками,
+  грузятся только проектные расширения.
 
 ## Тесты guard'ов
 - Каждый guard-тест обязан вызвать `isolateGuardEnv()` из `test/env.mjs` до
@@ -97,5 +101,5 @@
 - graft вынесен в отдельный пакет `pi-graft` (2026-11), отсюда ушёл целиком. Остались
   только ключи статуса с префиксом `z-` и комментарии при них: исторически бейдж должен
   был вставать после иконок graft/ponytail, порядок в футере держится на `localeCompare`
-  этих ключей. Префиксы не переименовывать; `gen-speed` сознательно взял `a-`, чтобы идти
-  первым.
+  этих ключей. Префиксы не переименовывать; не-`z-` ключей два: `gen-speed` и `edit-fresh`
+  сознательно взяли `a-`, чтобы идти первыми.

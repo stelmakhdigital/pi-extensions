@@ -175,7 +175,8 @@ Bundled-агенты (работают из коробки, переопреде
   текущего процесса — сессия продолжается внутри tmux.
 - env-оверрайды: `PI_SUBAGENTS_HANDOFF=ask|auto|never`,
   `PI_SUBAGENTS_MAX_CONCURRENT=N`, `PI_SUBAGENTS_STALL_MS=N`,
-  `PI_SUBAGENTS_SHELL_READY_MS=N`, `PI_SUBAGENTS_DISABLED=1`.
+  `PI_SUBAGENTS_STALL_REPING_TICKS=N`, `PI_SUBAGENTS_SHELL_READY_MS=N`,
+  `PI_SUBAGENTS_DISABLED=1`.
 - Флаг CLI: `--subagents-disabled` (аварийный отбой на запуск).
 
 ## Watchdog
