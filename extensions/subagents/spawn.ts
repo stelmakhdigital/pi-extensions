@@ -3,7 +3,7 @@
  * дочернего pi. startWatch/updateWidget передаются через setSpawnHooks из
  * index.ts (там living-таймер и регистрация), чтобы не было цикла модулей.
  */
-import { unlinkSync, writeFileSync, mkdirSync } from "node:fs";
+import { unlinkSync, writeFileSync, mkdirSync, existsSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { join } from "node:path";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
@@ -18,10 +18,11 @@ import {
 	resolveSessionMode,
 } from "./agents.ts";
 import { createChildSession, sessionsRootFor } from "./session.ts";
+import { findStaleResumedEntry, readLinesSafe } from "./completion.ts";
 import { artifactDir, ensureBackend, getConfig, getCtx, running, setConfig } from "./state.ts";
 import { COMPLETION_PROTOCOL_PROMPT, FINAL_REPORT_PROMPT } from "./prompts.ts";
 import { dropPaneRecord, writePaneRecord } from "./orphans.ts";
-import { newId, quote, slugify } from "./util.ts";
+import { newId, quote, slugify, basenameSafe } from "./util.ts";
 
 const CHILD_SCRIPT = fileURLToPath(new URL("./child.ts", import.meta.url));
 const PARENT_SCRIPT = fileURLToPath(new URL("./index.ts", import.meta.url));
@@ -82,11 +83,14 @@ export interface SpawnParams {
 	skills?: string;
 	tools?: string;
 	cwd?: string;
+	/** Докачка существующей сессии вместо новой: общий путь спавна (checks,
+	 *  surface, след, лаунчер) с resume-спецификой (cwd из заголовка, stale-запись). */
+	resume?: { sessionPath: string; message?: string; autoExit?: boolean };
 }
 
 export type SpawnOutcome =
 	| { ok: true; id: string; name: string; sessionFile: string; surface: string }
-	| { ok: false; error: string; code?: "disabled" | "backend" | "limit" | "unknown-agent" | "no-session" | "error" };
+	| { ok: false; error: string; code?: "disabled" | "backend" | "limit" | "unknown-agent" | "no-session" | "no-session-file" | "error" };
 
 export function buildLaunchScript(opts: {
 	r: RunningSubagent;
@@ -190,8 +194,62 @@ export async function spawnAgentInternal(params: SpawnParams, pi: ExtensionAPI):
 	}
 
 	const parentSessionFile = ctx.sessionManager.getSessionFile();
-	if (!parentSessionFile) {
+	if (!parentSessionFile && !params.resume) {
 		return { ok: false, error: "No parent session file available.", code: "no-session" };
+	}
+
+	if (params.resume) {
+		const rp = params.resume;
+		if (!existsSync(rp.sessionPath)) {
+			return { ok: false, error: `Session file not found: ${rp.sessionPath}`, code: "no-session-file" };
+		}
+		const plan = resumePlan(rp, ctx.cwd);
+		const id = newId();
+		const dir = artifactDir() ?? join(ctx.sessionManager.getSessionDir(), "artifacts");
+		mkdirSync(dir, { recursive: true });
+		const r: RunningSubagent = {
+			id,
+			name: plan.displayName,
+			task: rp.message ?? "(resumed session)",
+			surface: { kind: "pane", target: "" },
+			sessionFile: rp.sessionPath,
+			activityFile: join(dir, `resume-${id}.activity.json`),
+			launchScript: join(dir, `resume-${id}.launch.sh`),
+			startTime: Date.now(),
+			autoExit: plan.autoExit,
+			interactive: plan.interactive,
+			phase: "starting",
+			stallPingSent: false,
+			finished: false,
+		};
+		// Заменяем старую незавершённую запись той же sessionFile (например прерванный
+		// интерактивный оригинал): `.exit`-сайдкар делится на sessionFile и первым
+		// читателем consumes — финальная гонка не должна достаться старой записи.
+		// Её панель намеренно остаётся жив (возможно, полезная интерактивная панель).
+		const stale = findStaleResumedEntry(running.values(), rp.sessionPath, id);
+		if (stale) {
+			running.delete(stale.id);
+			hooks.updateWidget();
+		}
+		running.set(id, r);
+		hooks.startWatch();
+		hooks.updateWidget();
+		return launchChild(
+			r,
+			() =>
+				buildLaunchScript({
+					r,
+					def: undefined,
+					params: { task: rp.message ?? "" },
+					childCwd: plan.childCwd,
+					model: undefined,
+					childSessionFile: rp.sessionPath,
+					resumeMessage: rp.message,
+					autoExit: r.autoExit,
+					childExtensions: config.child?.extensions,
+				}),
+			{ shellReadyMs: config.tmux.shellReadyMs },
+		);
 	}
 
 	const id = newId();
@@ -240,53 +298,71 @@ export async function spawnAgentInternal(params: SpawnParams, pi: ExtensionAPI):
 	hooks.startWatch();
 	hooks.updateWidget();
 
+	return launchChild(
+		r,
+		() => {
+			let systemPromptFile: string | undefined;
+			const systemPrompt = [def?.body || params.systemPrompt, autoExit ? FINAL_REPORT_PROMPT : COMPLETION_PROTOCOL_PROMPT]
+				.filter(Boolean)
+				.join("\n\n");
+			if (systemPrompt) {
+				systemPromptFile = join(dir, `${slugify(name)}-${id}.systemprompt.md`);
+				writeFileSync(systemPromptFile, systemPrompt, "utf8");
+			}
+			const model = params.model ?? def?.model;
+			const thinking = params.thinking ?? def?.thinking;
+			const modelArg = model ? `${model}${thinking ? `:${thinking}` : ""}` : undefined;
+			return buildLaunchScript({
+				r,
+				def,
+				params,
+				childCwd,
+				model: modelArg,
+				systemPromptFile,
+				childSessionFile: session.file,
+				autoExit,
+				childExtensions: config.child?.extensions,
+			});
+		},
+		{ unlinkOnSurfaceFail: session.file, shellReadyMs: config.tmux.shellReadyMs },
+	);
+}
+
+/**
+ * Общий хвост spawn и resume: панель → след → скрипт → запуск, с откатом при
+ * сбое. Раньше хвост был продублирован в resume_agent и разъезжался с каждым
+ * изменением spawn (след, откат, квестия).
+ */
+async function launchChild(
+	r: RunningSubagent,
+	buildScript: () => string,
+	opts: { unlinkOnSurfaceFail?: string; shellReadyMs: number },
+): Promise<SpawnOutcome> {
 	let surface;
 	try {
-		surface = await ensureBackend().createSurface({ name });
+		surface = await ensureBackend().createSurface({ name: r.name });
 	} catch (err) {
-		running.delete(id);
+		running.delete(r.id);
 		hooks.updateWidget();
-		try {
-			unlinkSync(session.file);
-		} catch {}
+		if (opts.unlinkOnSurfaceFail) {
+			try {
+				unlinkSync(opts.unlinkOnSurfaceFail);
+			} catch {}
+		}
 		return { ok: false, error: `Failed to create tmux surface: ${(err as Error).message}`, code: "backend" };
 	}
 	r.surface = surface;
 	// Панель есть, pi ещё может не подняться — след обязан существовать уже сейчас.
 	writePaneRecord(r, surface.target);
 
-	let systemPromptFile: string | undefined;
-	const systemPrompt = [def?.body || params.systemPrompt, autoExit ? FINAL_REPORT_PROMPT : COMPLETION_PROTOCOL_PROMPT]
-		.filter(Boolean)
-		.join("\n\n");
-	if (systemPrompt) {
-		systemPromptFile = join(dir, `${slugify(name)}-${id}.systemprompt.md`);
-		writeFileSync(systemPromptFile, systemPrompt, "utf8");
-	}
-
-	const model = params.model ?? def?.model;
-	const thinking = params.thinking ?? def?.thinking;
-	const modelArg = model ? `${model}${thinking ? `:${thinking}` : ""}` : undefined;
-
-	const script = buildLaunchScript({
-		r,
-		def,
-		params,
-		childCwd,
-		model: modelArg,
-		systemPromptFile,
-		childSessionFile: session.file,
-		autoExit,
-		childExtensions: config.child?.extensions,
-	});
-	writeFileSync(r.launchScript, script, "utf8");
+	writeFileSync(r.launchScript, buildScript(), "utf8");
 
 	try {
 		// Smart shell-ready: wait for a prompt marker (max shellReadyMs), then send.
-		await waitForShellReady(ensureBackend(), surface, config.tmux.shellReadyMs);
+		await waitForShellReady(ensureBackend(), surface, opts.shellReadyMs);
 		await ensureBackend().sendCommand(surface, r.launchScript);
 	} catch (err) {
-		running.delete(id);
+		running.delete(r.id);
 		hooks.updateWidget();
 		try {
 			await ensureBackend().close(surface);
@@ -295,7 +371,23 @@ export async function spawnAgentInternal(params: SpawnParams, pi: ExtensionAPI):
 		return { ok: false, error: `Failed to launch sub-agent: ${(err as Error).message}`, code: "error" };
 	}
 
-	return { ok: true, id, name, sessionFile: session.file, surface: surface.target };
+	return { ok: true, id: r.id, name: r.name, sessionFile: r.sessionFile, surface: surface.target };
+}
+
+/** План resume: cwd из заголовка сессии (если жив), имя и режим auto-exit. */
+export function resumePlan(
+	rp: { sessionPath: string; autoExit?: boolean },
+	fallbackCwd: string,
+	name?: string,
+): { childCwd: string; displayName: string; autoExit: boolean; interactive: boolean } {
+	let childCwd = fallbackCwd;
+	try {
+		const header = JSON.parse(readLinesSafe(rp.sessionPath)[0] ?? "");
+		if (typeof header?.cwd === "string" && existsSync(header.cwd)) childCwd = header.cwd;
+	} catch {}
+	const displayName = name?.trim() || `Resume ${basenameSafe(rp.sessionPath)}`;
+	const autoExit = rp.autoExit ?? true;
+	return { childCwd, displayName, autoExit, interactive: autoExit === false };
 }
 
 /** configRef lazy-init как в оригинале: `configRef ?? (configRef = loadConfig(...))`. */

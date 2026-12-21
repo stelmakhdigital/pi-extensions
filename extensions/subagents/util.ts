@@ -59,3 +59,8 @@ export function formatUsage(r: { usage?: { total: number; cost: number } | undef
 	const cost = u.cost > 0 ? ` · $${u.cost < 0.01 ? u.cost.toFixed(4) : u.cost.toFixed(2)}` : "";
 	return ` · ${formatTokens(u.total)} tok${cost}`;
 }
+
+export function basenameSafe(file: string): string {
+	const base = file.split("/").pop() ?? file;
+	return base.length > 24 ? `…${base.slice(-24)}` : base;
+}

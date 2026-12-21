@@ -22,7 +22,7 @@
  * nothing in child sessions (PI_SUBAGENTS_CHILD_ID guard) — recursive spawns
  * are impossible by construction.
  */
-import { existsSync, mkdirSync, writeFileSync } from "node:fs";
+import { existsSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { Text, truncateToWidth } from "@earendil-works/pi-tui";
@@ -34,12 +34,12 @@ import { EMPTY_CHILD_USAGE, lastAssistantText, readChildUsage } from "./session.
 import { artifactDir, ensureBackend, getConfig, getCtx, getPi, running, setConfig, setCtx, setPi } from "./state.ts";
 import { EXIT_SENTINEL_RE, ITERATE_PROMPT, PHASE_FALLBACK_PROMPTS } from "./prompts.ts";
 import { classifyPhase, nextStallAction, shouldCheckSentinel } from "./watch.ts";
-import { dropPaneRecord, sweepOrphanPanes, writePaneRecord } from "./orphans.ts";
-import { findStaleResumedEntry, finishSubagent, readLinesSafe, readSnapshot, readExitSidecar, unlinkExitSidecar, RESULT_CUSTOM_TYPE } from "./completion.ts";
+import { dropPaneRecord, sweepOrphanPanes } from "./orphans.ts";
+import { finishSubagent, readLinesSafe, readSnapshot, readExitSidecar, unlinkExitSidecar, RESULT_CUSTOM_TYPE } from "./completion.ts";
 import { invalidateWidget, renderDoctorReport, updateWidget, type DoctorCheck } from "./render.ts";
 import { HANDOFF_GUARD_ENV, maybeHandoff } from "./handoff.ts";
-import { buildLaunchScript, isDisabledFlag, setSpawnHooks, spawnAgentInternal, waitForShellReady, type SpawnParams } from "./spawn.ts";
-import { execFileAsync, formatElapsedMs, formatTokens, newId } from "./util.ts";
+import { isDisabledFlag, setSpawnHooks, spawnAgentInternal, type SpawnParams } from "./spawn.ts";
+import { execFileAsync, formatElapsedMs, formatTokens } from "./util.ts";
 import { sandboxIsolates } from "../sandbox-state.ts";
 
 const REPORT_CUSTOM_TYPE = "subagents.report";
@@ -531,101 +531,18 @@ export default function subagentsExtension(pi: ExtensionAPI): void {
 		}),
 		async execute(_toolCallId, params) {
 			const { sessionPath, name, message, autoExit } = params as { sessionPath: string; name?: string; message?: string; autoExit?: boolean };
-			if (!existsSync(sessionPath)) {
-				return { content: [{ type: "text", text: `Session file not found: ${sessionPath}` }], details: td({ error: "no-session-file" }) };
-			}
-			const ctx = getCtx();
-			if (!ctx) return { content: [{ type: "text", text: "Not ready." }], details: td({ error: "not-ready" }) };
-
-			const cfg = getConfig() ?? ensureConfig(ctx);
-			const liveCount = [...running.values()].filter((x) => !x.finished).length;
-			if (liveCount >= cfg.limits.maxConcurrent) {
-				return { content: [{ type: "text", text: `Concurrency limit reached (${cfg.limits.maxConcurrent}). Wait for a sub-agent to finish.` }], details: td({ error: "limit" }) };
-			}
-
-			// Child cwd comes from the session header.
-			let childCwd = ctx.cwd;
-			const headerLine = readLinesSafe(sessionPath)[0];
-			try {
-				const header = JSON.parse(headerLine);
-				if (typeof header?.cwd === "string" && existsSync(header.cwd)) childCwd = header.cwd;
-			} catch {}
-
-			const id = newId();
-			const displayName = name?.trim() || `Resume ${basenameSafe(sessionPath)}`;
-			const dir = artifactDir() ?? join(ctx.sessionManager.getSessionDir(), "artifacts");
-			mkdirSync(dir, { recursive: true });
-			const r: RunningSubagent = {
-				id,
-				name: displayName,
-				task: message ?? "(resumed session)",
-				surface: { kind: "pane", target: "" },
-				sessionFile: sessionPath,
-				activityFile: join(dir, `resume-${id}.activity.json`),
-				launchScript: join(dir, `resume-${id}.launch.sh`),
-				startTime: Date.now(),
-				autoExit: autoExit ?? true,
-				interactive: (autoExit ?? true) === false,
-				phase: "starting",
-				stallPingSent: false,
-				finished: false,
-			};
-
-			// Replace the old unfinished entry for the same sessionFile (e.g. the interrupted
-			// original interactive one): the `.exit` sidecar is shared per sessionFile and consumed
-			// by the first reader, so it must not win the finished race against the resumed entry.
-			// Its pane is intentionally left alive (may be a still-useful interactive pane).
-			const stale = findStaleResumedEntry(running.values(), sessionPath, id);
-			if (stale) {
-				running.delete(stale.id);
-				updateWidget();
-			}
-
-			// Reserve the concurrency slot before the first await (see spawn path).
-			running.set(id, r);
-			startWatch();
-			updateWidget();
-
-			let surface;
-			try {
-				surface = await ensureBackend().createSurface({ name: displayName });
-			} catch (err) {
-				running.delete(id);
-				updateWidget();
-				return { content: [{ type: "text", text: `Failed to create tmux surface: ${(err as Error).message}` }], details: td({ error: "surface" }) };
-			}
-			r.surface = surface;
-			// См. spawn-путь: след нужен сразу после создания панели.
-			writePaneRecord(r, surface.target);
-
-			const script = buildLaunchScript({
-				r,
-				def: undefined,
-				params: { task: message ?? "" },
-				childCwd,
-				model: undefined,
-				childSessionFile: sessionPath,
-				resumeMessage: message,
-				autoExit: r.autoExit,
-				childExtensions: getConfig()?.child?.extensions,
-			});
-			writeFileSync(r.launchScript, script, "utf8");
-
-			try {
-				await waitForShellReady(ensureBackend(), surface, getConfig()?.tmux.shellReadyMs ?? 700);
-				await ensureBackend().sendCommand(surface, r.launchScript);
-			} catch (err) {
-				running.delete(id);
-				updateWidget();
-				try {
-					await ensureBackend().close(surface);
-					if (!(await ensureBackend().isAlive(surface))) dropPaneRecord(r);
-				} catch {}
-				return { content: [{ type: "text", text: `Resume failed: ${(err as Error).message}` }], details: td({ error: (err as Error).message }) };
+			// Общий путь со spawn: disabled-флаг, tmux-probe, лимит, surface, след,
+			// откат — всё в spawnAgentInternal (раньше здесь был дубликат-клон).
+			const outcome = await spawnAgentInternal(
+				{ task: message ?? "(resumed session)", name, resume: { sessionPath, message, autoExit } },
+				pi,
+			);
+			if (!outcome.ok) {
+				return { content: [{ type: "text", text: outcome.error }], details: td({ error: outcome.code ?? "error" }) };
 			}
 			return {
-				content: [{ type: "text", text: `Resumed sub-agent "${displayName}" (id ${id}, pane ${surface.target}). Result arrives automatically as a steer message.` }],
-				details: td({ status: "resumed", id, sessionFile: sessionPath }),
+				content: [{ type: "text", text: `Resumed sub-agent "${outcome.name}" (id ${outcome.id}, pane ${outcome.surface}). Result arrives automatically as a steer message.` }],
+				details: td({ status: "resumed", id: outcome.id, sessionFile: outcome.sessionFile }),
 			};
 		},
 	});
@@ -824,17 +741,13 @@ export default function subagentsExtension(pi: ExtensionAPI): void {
 	});
 }
 
-function basenameSafe(file: string): string {
-	const base = file.split("/").pop() ?? file;
-	return base.length > 24 ? `…${base.slice(-24)}` : base;
-}
-
 // ── совместимость внешнего API модуля ──
 // Тесты (test/subagents*.test.mjs, *-live.mjs) и сторонние модули импортируют
 // эти имена с путя расширения; после разбиения они живут в подмодулях.
 export {
 	buildLaunchScript,
 	isDisabledFlag,
+	resumePlan,
 	spawnAgentInternal,
 	waitForShellReady,
 	type SpawnOutcome,

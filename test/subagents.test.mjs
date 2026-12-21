@@ -24,7 +24,7 @@ const { createTmuxBackend } = jiti("../extensions/subagents/tmux-backend.ts");
 const ext = jiti("../extensions/subagents/index.ts");
 const child = jiti("../extensions/subagents/child.ts");
 const sandboxState = jiti("../extensions/sandbox-state.ts");
-const { buildLaunchScript, classifyPhase, waitForShellReady, renderDoctorReport, resultText, nextStallAction, closesSurfacesOnShutdown, paneRecordFile, writePaneRecord, dropPaneRecord, orphanCandidate, trailPointsToForeignPane, sweepPaneRecords, sweepForeignTrails, isShellCmd, ORPHAN_GRACE_MS, SWEEP_MAX_CLOSES, readExitSidecar, unlinkExitSidecar, runTmuxHandoff } = ext;
+const { buildLaunchScript, classifyPhase, waitForShellReady, renderDoctorReport, resultText, nextStallAction, closesSurfacesOnShutdown, paneRecordFile, writePaneRecord, dropPaneRecord, orphanCandidate, trailPointsToForeignPane, sweepPaneRecords, sweepForeignTrails, isShellCmd, ORPHAN_GRACE_MS, SWEEP_MAX_CLOSES, readExitSidecar, unlinkExitSidecar, runTmuxHandoff, resumePlan } = ext;
 
 const results = [];
 async function check(name, fn) {
@@ -444,6 +444,25 @@ await check("launch script: resume — без task, с resumeMessage и allowlis
 	assert(script.includes("--tools 'read,bash,agent_done,agent_ping'") || script.includes("--tools read,bash,agent_done,agent_ping"), "allowlist: " + script);
 	assert(script.includes("PI_SUBAGENTS_AUTO_EXIT=0"), "auto-exit off");
 	assert(script.includes("--session /old/session.jsonl"), "resume --session");
+});
+
+await check("resumePlan: cwd из заголовка, fallback, имя и auto-exit", () => {
+	const dir = mkdtempSync(join(tmpdir(), "sub-resume-"));
+	const live = mkdtempSync(join(tmpdir(), "sub-cwd-"));
+	const s1 = join(dir, "sess-a.jsonl");
+	writeFileSync(s1, JSON.stringify({ type: "session", cwd: live }) + "\n", "utf8");
+	const p1 = resumePlan({ sessionPath: s1 }, "/fallback");
+	assert(p1.childCwd === live, "cwd из заголовка");
+	assert(p1.displayName === "Resume sess-a.jsonl", "имя по умолчанию: " + p1.displayName);
+	assert(p1.autoExit === true && p1.interactive === false, "auto-exit по умолчанию");
+	const s2 = join(dir, "sess-b.jsonl");
+	writeFileSync(s2, JSON.stringify({ type: "session", cwd: "/nonexistent-xyz" }) + "\n", "utf8");
+	assert(resumePlan({ sessionPath: s2 }, "/fallback").childCwd === "/fallback", "мёртвый cwd из заголовка → fallback");
+	const s3 = join(dir, "sess-c.jsonl");
+	writeFileSync(s3, "не json\n", "utf8");
+	assert(resumePlan({ sessionPath: s3 }, "/fb").childCwd === "/fb", "битый заголовок → fallback");
+	const p2 = resumePlan({ sessionPath: s1, autoExit: false }, "/fb", "  Мой имя  ");
+	assert(p2.displayName === "Мой имя" && p2.interactive === true && p2.autoExit === false, "имя и interactive");
 });
 
 // ── watchdog classification ──
