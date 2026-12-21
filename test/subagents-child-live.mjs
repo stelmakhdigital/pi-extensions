@@ -102,7 +102,7 @@ const mkCtx = () => ({
 	ui: { notify: (t) => notes.push(t), setStatus() {}, setWidget() {}, select: async () => undefined, theme: { fg: (_c, s) => s, bg: (_c, s) => s, bold: (s) => s } },
 });
 const trailFiles = () => readdirSync(dir).filter((f) => f.endsWith(".pane"));
-const trailOf = (pane) => trailFiles().find((f) => readFileSync(join(dir, f), "utf8").trim() === pane);
+const trailOf = (pane) => trailFiles().find((f) => readFileSync(join(dir, f), "utf8").split("\n")[0] === pane);
 
 async function main() {
 	T("kill-server");
