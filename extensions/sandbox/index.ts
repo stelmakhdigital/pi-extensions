@@ -75,9 +75,10 @@ function savedLevel(root: string): Level | null {
 }
 const LEVELS: Level[] = ["off", "dev", "untrusted", "vm"];
 function rememberLevel(root: string, level: Level) {
+	// off — тоже явное решение: иначе «доверяю без песочницы» забывался и
+	// промпт лез при каждом запуске. Сброс — только /sandbox forget.
 	const store = loadTrustStore();
-	if (level === "off") delete store[root];
-	else store[root] = { level, at: Date.now() };
+	store[root] = { level, at: Date.now() };
 	saveTrustStore(store);
 }
 function forgetLevel(root: string) {

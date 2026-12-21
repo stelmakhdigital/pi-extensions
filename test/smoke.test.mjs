@@ -423,6 +423,31 @@ const noUiCtx = {
 		if (calls !== 1) throw new Error("спросил при resume: " + calls);
 	});
 
+	await check("sandbox-trust: L0 (off) — тоже сохраняется, при следующем старте не спрашивает", async () => {
+		cleanStore();
+		const sbxExt6 = jiti("../extensions/sandbox/index.ts");
+		const pi6 = makePi();
+		sbxExt6.default(pi6);
+		let calls = 0;
+		const ctxT = mkCtx(plain);
+		ctxT.ui.select = async (_t, opts) => { calls++; return opts[0]; }; // «Доверяю (L0)»
+		const res = await pi6.handlers.project_trust({ type: "project_trust", cwd: plain }, ctxT);
+		if (res.trusted !== "yes") throw new Error("L0 должен быть yes: " + JSON.stringify(res));
+		const store = JSON.parse(rfs(trustFile, "utf8"));
+		if (store[plain]?.level !== "off") throw new Error("off не сохранён: " + JSON.stringify(store));
+		// следующая сессия в том же проекте — без промпта и без песочницы
+		const sbxExt7 = jiti("../extensions/sandbox/index.ts");
+		const pi7 = makePi();
+		sbxExt7.default(pi7);
+		ctxT.ui.select = async () => { calls++; return "x"; };
+		const res2 = await pi7.handlers.project_trust({ type: "project_trust", cwd: plain }, ctxT);
+		if (calls !== 1) throw new Error("спросил повторно при сохранённом off");
+		if (res2.trusted !== "yes") throw new Error("неверный trust: " + JSON.stringify(res2));
+		const ev = { toolName: "bash", input: { command: "echo x" } };
+		await pi7.handlers.tool_call(ev, { ...noUiCtx, cwd: plain });
+		if (/sandbox-exec|bwrap/.test(String(ev.input.command))) throw new Error("off, но команда завёрнута");
+	});
+
 	delete process.env.PI_SANDBOX_TRUST_FILE;
 	// фикстуры — только для этого смоука, в $HOME их не оставляем
 	rmSync(join(homedir(), "pi-sbx-fixture"), { recursive: true, force: true });
