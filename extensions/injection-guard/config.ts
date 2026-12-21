@@ -3,6 +3,7 @@
  * Перенесено из index.ts без изменения поведения.
  */
 import * as path from "node:path";
+import { globToRegExp as sharedGlob } from "../glob.ts";
 import { readJson } from "../json-store.ts";
 import type { RedactScope } from "./redact.ts";
 
@@ -13,11 +14,11 @@ export function validMode(v: unknown): Mode {
 	return v === "off" || v === "label" || v === "strict" ? v : DEFAULT_MODE;
 }
 
-/** Glob полного пути: `*` пересекает `/`, якорь `^...$`. НЕ то же самое, что
- *  text-guard/config.ts (там суффикс пути и `**`): унификация — только с
- *  baseline-тестами на реальных конфигах. */
+/** Glob полного пути: `*` пересекает `/`, якорь `^...$`. Диалект общего движка
+ *  (extensions/glob.ts); НЕ то же самое, что tg-path-suffix у text-guard.
+ *  Golden: test/glob.test.mjs. */
 export function globToRegExp(glob: string): RegExp {
-	return new RegExp("^" + glob.replace(/[.+^${}()|[\]\\]/g, "\\$&").replace(/\*/g, ".*").replace(/\?/g, ".") + "$", "i");
+	return sharedGlob(glob, "ig-full");
 }
 
 export type Config = {

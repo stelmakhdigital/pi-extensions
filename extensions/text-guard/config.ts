@@ -1,5 +1,6 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
+import { globToRegExp as sharedGlob } from "../glob.ts";
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 
 export type Mode = "off" | "warn" | "strict";
@@ -125,17 +126,11 @@ export type Config = {
 };
 
 /** Glob пути-суффикса: `*` не пересекает `/`, `**` — любая глубина, якорь «конец
- *  пути». НЕ то же самое, что injection-guard/config.ts (там полный путь, `*`
- * пересекает `/`): одинаковые паттерны в .text-guard.json и .injection-guard.json
- *  значат разное; унификация — только с baseline-тестами на реальных конфигах. */
+ *  пути». Диалект общего движка (extensions/glob.ts); НЕ то же самое, что
+ *  ig-full у injection-guard: одинаковые паттерны в .text-guard.json и
+ *  .injection-guard.json значат разное. Golden: test/glob.test.mjs. */
 function globToRegExp(glob: string): RegExp {
-	const body = glob
-		.replace(/[.+^${}()|[\]\\]/g, "\\$&")
-		.replace(/\*\*/g, "::")
-		.replace(/\*/g, "[^/]*")
-		.replace(/::/g, ".*")
-		.replace(/\?/g, ".");
-	return new RegExp(`(?:^|/)${body}$`, "i");
+	return sharedGlob(glob, "tg-path-suffix");
 }
 
 export function readConfig(cwd: string, ctx?: ExtensionContext): Config {
