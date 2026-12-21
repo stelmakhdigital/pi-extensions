@@ -64,3 +64,12 @@ export function shouldResetGuards(
 	}
 	return true;
 }
+
+/**
+ * Режим субагента: PI_SUBAGENT_DEPTH читается один раз при загрузке общего
+ * модуля — четыре guard'а не разъезжаются в определении.
+ */
+export const IS_SUBAGENT: boolean = (() => {
+	const d = Number(process.env.PI_SUBAGENT_DEPTH ?? "0");
+	return Number.isFinite(d) && d >= 1;
+})();

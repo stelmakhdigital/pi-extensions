@@ -3,7 +3,7 @@ import { isToolCallEventType } from "@earendil-works/pi-coding-agent";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
-import { loadGuard, saveGuard, shouldResetGuards } from "../guard-state.ts";
+import { IS_SUBAGENT, loadGuard, saveGuard, shouldResetGuards } from "../guard-state.ts";
 import { pathCandidates } from "../shell-parse.ts";
 import { isSecretPath } from "../secret-paths.ts";
 import { canonical } from "../paths.ts";
@@ -45,8 +45,7 @@ import { isYolo } from "../yolo-mode.ts";
 // не обрезается truncateToWidth (см. аналогичный комментарий в bash-guard).
 const STATUS_KEY = " z-dir-guard"; // "z-": бейдж после иконок graft/ponytail (localeCompare)
 
-const _subagentDepth = Number(process.env.PI_SUBAGENT_DEPTH ?? "0");
-const _isSubagent = Number.isFinite(_subagentDepth) && _subagentDepth >= 1;
+const _isSubagent = IS_SUBAGENT;
 
 /** Раскрывает `~` и `~/...` в домашнюю директорию. */
 function expandHome(p: string): string {
