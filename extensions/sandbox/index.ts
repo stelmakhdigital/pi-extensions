@@ -131,20 +131,27 @@ function projectRoot(cwd: string): string {
 	return resolve(cwd);
 }
 
-/** Файл-маркер `.sandbox` с уровнем, найденный вверх от корня проекта. */
-function markerLevel(cwd: string): Level | null {
+/** Файл-маркер `.sandbox`, найденный вверх от корня проекта: уровень (null —
+ *  файла нет или контент побит) и сырой контент найденного файла. */
+function findMarker(cwd: string): { level: Level | null; raw: string | null } {
 	let dir = projectRoot(cwd);
 	for (;;) {
 		const p = join(dir, ".sandbox");
 		if (existsSync(p)) {
 			const raw = readFileSync(p, "utf8").trim();
-			return raw === "dev" || raw === "untrusted" || raw === "vm" || raw === "off" ? (raw as Level) : null;
+			const level = raw === "dev" || raw === "untrusted" || raw === "vm" || raw === "off" ? (raw as Level) : null;
+			return { level, raw };
 		}
 		const parent = dir.slice(0, dir.lastIndexOf("/")) || "/";
 		if (parent === dir) break;
 		dir = parent;
 	}
-	return null;
+	return { level: null, raw: null };
+}
+
+/** Уровень из файла-маркера, найденного вверх от корня проекта. */
+function markerLevel(cwd: string): Level | null {
+	return findMarker(cwd).level;
 }
 
 /** Fake HOME: один раз на сессию, чистая среда для команд (identity git сохраняется). */
@@ -303,20 +310,41 @@ export default function (pi: ExtensionAPI) {
 	// session_start-фолбэк), чтобы не спрашивать дважды за один запуск.
 	const trustPromptedRoots = new Set<string>();
 
+	// Опечатка во флаге и побитый маркер предупреждают один раз на сессию:
+	// молчание выглядело бы как «всё в порядке, off».
+	let warnedBadFlag = false;
+	let warnedBrokenMarker = false;
+
 	function activeLevel(ctx: ExtensionContext): Level {
 		if (sessionLevel) return sessionLevel;
 		const flag = pi.getFlag("sandbox-level");
-		// Невалидное значение флага = off, а не «как попало завёрнутая команда»
-		// с вводящим в заблуждение бейджем.
-		if (typeof flag === "string" && flag) return (LEVELS as string[]).includes(flag) ? (flag as Level) : "off";
+		if (typeof flag === "string" && flag) {
+			if ((LEVELS as string[]).includes(flag)) return flag as Level;
+			// Невалидный флаг — опечатка, а не решение «выключить»: игнорируем
+			// флаг и падаем на маркер/доверие, иначе `--sandbox-level=Trusted`
+			// молча обнулял бы изоляцию проекта с .sandbox=untrusted.
+			if (ctx.hasUI && !warnedBadFlag) {
+				warnedBadFlag = true;
+				ctx.ui.notify(`--sandbox-level="${flag}" — не уровень (ждён один из: ${LEVELS.join(" | ")}); флаг игнорирую, уровень берётся из .sandbox/решения о доверии`, "warning");
+			}
+		}
 		const root = projectRoot(ctx.cwd);
-		return markerLevel(root) ?? savedLevel(root) ?? "off";
+		const marker = findMarker(root);
+		if (marker.level) return marker.level;
+		const saved = savedLevel(root);
+		if (saved) return saved;
+		// Побитый .sandbox — по-прежнему null (не уровень), но не молча.
+		if (marker.raw !== null && ctx.hasUI && !warnedBrokenMarker) {
+			warnedBrokenMarker = true;
+			ctx.ui.notify(`файл .sandbox побит (в нём «${marker.raw.slice(0, 40)}», ждён один из: ${LEVELS.join(" | ")}) — считаю off`, "warning");
+		}
+		return "off";
 	}
 
 	function levelSource(ctx: ExtensionContext): string {
 		if (sessionLevel) return "сессия (/sandbox on)";
 		const flag = pi.getFlag("sandbox-level");
-		if (typeof flag === "string" && flag) return "флаг --sandbox-level";
+		if (typeof flag === "string" && flag && (LEVELS as string[]).includes(flag)) return "флаг --sandbox-level";
 		if (markerLevel(ctx.cwd)) return "файл .sandbox";
 		if (savedLevel(projectRoot(ctx.cwd))) return "сохранённое решение о доверии";
 		return "по умолчанию (off)";
@@ -365,7 +393,8 @@ export default function (pi: ExtensionAPI) {
 		if (trustPromptedRoots.has(root)) return;
 		if (markerLevel(root) || savedLevel(root)) return;
 		const flag = pi.getFlag("sandbox-level");
-		if (typeof flag === "string" && flag) return;
+		// Невалидный флаг игнорируется (см. activeLevel) — и не подавляет промпт.
+		if (typeof flag === "string" && flag && (LEVELS as string[]).includes(flag)) return;
 		const label = await ctx.ui.select(`Проект ${root}: доверяешь ли ты ему? (первый запуск)`, TRUST_PROMPT_OPTIONS.map((o) => o.label));
 		const opt = TRUST_PROMPT_OPTIONS.find((o) => o.label === label);
 		if (!opt) return;

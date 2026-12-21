@@ -80,6 +80,16 @@ has("кластер флажков в любом порядке (-fr)", "rm -fr 
 // срабатывает только на реальный сбой парсера.
 clean("сбалансированные кавычки без разбора — не блокируется вслепую", "echo \"unbalanced");
 
+// Кластерные флажки с c: bash -lic "..." — та же вложенная команда, что bash -c.
+high("bash -lic разворачивает вложенщину", 'bash -lic "rm -rf x"');
+high("zsh -xyc разворачивает вложенщину", 'zsh -xyc "git push --force"');
+check("bash -lic с безобидной вложенщиной — чисто", risk('bash -lic "echo hi"') === null);
+// Интерпретаторы: код из аргумента — носитель произвольного исполнения.
+medium("python -c — носитель", 'python -c "import os"');
+medium("node -e — носитель", "node -e 'process.exit(1)'");
+medium("perl -e — носитель", "perl -e 'print 1'");
+check("python без флага-скрипта — не носитель", risk("python script.py") === null);
+
 // Дедупликация причин
 const dup = risk("rm -rf a && rm -rf b");
 check(

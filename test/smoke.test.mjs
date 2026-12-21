@@ -319,6 +319,56 @@ const noUiCtx = {
 		if (sandboxState.sandboxIsolates(ctxSbx)) throw new Error("vm помечен как изолирующий уровень");
 	});
 
+	await check("sandbox: невалидный --sandbox-level игнорируется, уровень берётся из .sandbox", async () => {
+		// Опечатка в флаге на проекте с .sandbox=untrusted НЕ должна означать
+		// «полная неизоляция»: флаг игнорируется (с разовым предупреждением),
+		// падаем на маркер → untrusted, а не на off.
+		writeFileSync(fixture + "/.sandbox", "untrusted\n");
+		const piTypo = makePi();
+		piTypo.getFlag = (name) => (name === "sandbox-level" ? "Trusted" : false);
+		sbxExt.default(piTypo);
+		const warns = [];
+		const ctxTypo = { ...noUiCtx, hasUI: true, cwd: fixture, ui: { ...noUiCtx.ui, notify: (m) => warns.push(String(m)), select: async () => undefined } };
+		await piTypo.handlers.session_start({ type: "session_start", reason: "startup" }, ctxTypo);
+		if (!warns.some((w) => w.includes("Trusted"))) throw new Error("нет предупреждения о невалидном флаге: " + JSON.stringify(warns));
+		const ev = { toolName: "bash", input: { command: "echo typo" } };
+		const res = await piTypo.handlers.tool_call(ev, ctxTypo);
+		const wrapped = String(ev.input.command);
+		if (globalThis.__piBackendOk) {
+			// заголовок wrap-комментария несёт уровень на обеих платформах
+			if (!/bwrap|sandbox-exec/.test(wrapped) || !wrapped.includes("sandbox:untrusted"))
+				throw new Error("битый флаг дал не-untrusted: " + wrapped.slice(0, 150));
+			if (process.platform === "linux" && !wrapped.includes("--unshare-net"))
+				throw new Error("untrusted без --unshare-net: " + wrapped.slice(0, 150));
+		} else if (!res?.block || !/бэкенд|backend/i.test(String(res.reason))) {
+			// без рабочего бэкенда уровень активен = fail-closed блок, а не тихий off
+			throw new Error("битый флаг дал off вместо untrusted: " + wrapped.slice(0, 150));
+		}
+		writeFileSync(fixture + "/.sandbox", "dev\n");
+	});
+
+	await check("sandbox: побитый .sandbox — разовое предупреждение и считаем off", async () => {
+		process.env.PI_SANDBOX_TRUST_FILE = join(tmpdir(), `pi-sbx-trust-none-${process.pid}.json`);
+		writeFileSync(fixture + "/.sandbox", "Trusted\n");
+		const piBroken = makePi();
+		sbxExt.default(piBroken);
+		const warns = [];
+		const ctxBroken = { ...noUiCtx, hasUI: true, cwd: fixture, ui: { ...noUiCtx.ui, notify: (m) => warns.push(String(m)), select: async () => undefined } };
+		await piBroken.handlers.session_start({ type: "session_start", reason: "startup" }, ctxBroken);
+		if (!warns.some((w) => /побит/i.test(w))) throw new Error("нет предупреждения о побитом .sandbox: " + JSON.stringify(warns));
+		// семантика null не изменилась: off → команда не тронута
+		const ev = { toolName: "bash", input: { command: "echo broken-marker" } };
+		const res = await piBroken.handlers.tool_call(ev, ctxBroken);
+		if (res !== undefined || ev.input.command !== "echo broken-marker")
+			throw new Error("побитый маркер не считается off: " + JSON.stringify(res) + " " + String(ev.input.command).slice(0, 120));
+		// предупреждение разовое: повторный session_start его не добавляет
+		const warns2 = [];
+		await piBroken.handlers.session_start({ type: "session_start", reason: "resume" }, { ...ctxBroken, ui: { ...ctxBroken.ui, notify: (m) => warns2.push(String(m)) } });
+		if (warns2.length !== 0) throw new Error("предупреждение о побитом .sandbox повторилось: " + JSON.stringify(warns2));
+		writeFileSync(fixture + "/.sandbox", "dev\n");
+		delete process.env.PI_SANDBOX_TRUST_FILE;
+	});
+
 	await check("sandbox: без маркера — passthrough", async () => {
 		const plain = join(homedir(), "pi-sbx-fixture-plain");
 		if (!existsSync(plain + "/.git")) {
@@ -335,7 +385,7 @@ const noUiCtx = {
 // === 5. sandbox: trust prompt (project_trust + session_start fallback) ===
 {
 	const { unlinkSync, readFileSync: rfs } = await import("node:fs");
-	const trustFile = "/tmp/pi-sbx-trust-test.json";
+	const trustFile = join(tmpdir(), `pi-sbx-trust-test-${process.pid}.json`);
 	const cleanStore = () => { try { unlinkSync(trustFile); } catch {} };
 	process.env.PI_SANDBOX_TRUST_FILE = trustFile;
 

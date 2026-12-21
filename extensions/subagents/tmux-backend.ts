@@ -163,14 +163,12 @@ export function createTmuxBackend(options: TmuxBackendOptions = {}): MuxBackend 
 		},
 
 		async batchStatus(surfaces) {
+			// Сбой tmux БРОСАЕМ, а не превращаем в «все мертвы»: вызывающий отличает
+			// «нет данных» от «панель мертва»; молчаливый all-false убивал живые панели
+			// детей одним неудачным exec.
+			const out = tmux("list-panes", "-s", "-F", "#{pane_id}");
+			const alive = new Set(out.split("\n").filter(Boolean));
 			const result = new Map<string, boolean>();
-			let alive: Set<string> = new Set();
-			try {
-				const out = tmux("list-panes", "-s", "-F", "#{pane_id}");
-				alive = new Set(out.split("\n").filter(Boolean));
-			} catch {
-				alive = new Set();
-			}
 			for (const surface of surfaces) result.set(surface.target, alive.has(surface.target));
 			return result;
 		},

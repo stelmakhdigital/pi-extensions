@@ -2,7 +2,7 @@ import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { DynamicBorder, isToolCallEventType } from "@earendil-works/pi-coding-agent";
 import type { SelectItem } from "@earendil-works/pi-tui";
 import { Container, SelectList, Text } from "@earendil-works/pi-tui";
-import { commandSegments, headUtility, isOpToken, parseTokens, physicalLines, splitOnOps, tokensToStrings, type Token } from "../shell-parse.ts";
+import { commandSegments, headUtility, isOpToken, parseTokens, physicalLines, shellScriptArg, splitOnOps, tokensToStrings, type Token } from "../shell-parse.ts";
 import { loadGuard, saveGuard, shouldResetGuards } from "../guard-state.ts";
 import { isYolo } from "../yolo-mode.ts";
 import { sandboxIsolates } from "../sandbox-state.ts";
@@ -107,6 +107,15 @@ function mergeRisks(parts: Array<Risk | null>): Risk | null {
 	};
 }
 
+/** Головы-интерпретаторы и их флаги «скрипт в аргументе». */
+const INTERPRETER_SCRIPT_FLAGS: Record<string, string[]> = {
+	python: ["-c"],
+	python3: ["-c"],
+	node: ["-e", "--eval"],
+	perl: ["-e"],
+	ruby: ["-e"],
+};
+
 function analyzeSegment(seg: Token[], depth = 0, strictGit = false, skipRm = false): Risk | null {
 	const reasons: string[] = [];
 	// Уровень по умолчанию — «medium»; проверки лишь поднимают его до «high».
@@ -136,11 +145,12 @@ function analyzeSegment(seg: Token[], depth = 0, strictGit = false, skipRm = fal
 		high("sudo (повышенные привилегии)");
 	}
 
-	// Вложенная команда внутри sh -c / bash -c / zsh -c / …: разбираем её тоже (глубина ≤ 2).
-	// Без этого `bash -c "rm -rf x"` проходила бы неразобранной строкой-аргументом.
-	if ((cmd === "sh" || cmd === "bash" || cmd === "zsh" || cmd === "dash" || cmd === "fish") && rest.includes("-c") && depth < 2) {
-		const ci = rest.indexOf("-c");
-		const inner = rest[ci + 1];
+	// Вложенная команда внутри sh -c / bash -lic / zsh -xc / …: разбираем её тоже
+	// (глубина ≤ 2). Флаг ищем через общий shellScriptArg: литеральный `-c`
+	// пропускал кластеры (`bash -lic "rm -rf x"`) — включённый guard оказывался
+	// строже выключенного, у которого тот же разбор уже был в commandSegments.
+	if ((cmd === "sh" || cmd === "bash" || cmd === "zsh" || cmd === "dash" || cmd === "fish") && depth < 2) {
+		const inner = shellScriptArg(args);
 		if (typeof inner === "string" && inner.trim()) {
 			const innerRisk = analyzeBashCommand(inner, depth + 1, strictGit, skipRm);
 			if (innerRisk) {
@@ -148,6 +158,15 @@ function analyzeSegment(seg: Token[], depth = 0, strictGit = false, skipRm = fal
 				for (const r of innerRisk.reasons) reasons.push(`${cmd} -c: ${r}`);
 			}
 		}
+	}
+
+	// Код интерпретатора из аргумента — носитель произвольного исполнения, как
+	// sh -c, но внутренний текст не shell и не разбирается — спрашиваем как есть.
+	// shortcut: скрипты интерпретаторов не анализируются; если ложные запросы
+	// накопятся — разбирать python os.system/subprocess через ast.
+	const iFlags = INTERPRETER_SCRIPT_FLAGS[cmd];
+	if (iFlags && rest.some((a) => typeof a === "string" && iFlags.includes(a))) {
+		reasons.push(`${cmd} ${iFlags.join("/")} (выполнение произвольного кода из аргумента)`);
 	}
 
 	// rm/rmdir/unlink

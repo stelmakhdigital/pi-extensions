@@ -441,9 +441,11 @@ export default function (pi: ExtensionAPI) {
 		if (target && untrustedSource() && !isToolCallEventType("bash", event))
 			return block(ctx, `доступ к секрету после внешнего контента (${target}, источник: ${untrustedSource()}).`);
 
-		// Слой 3: эскалация в окне недоверия.
+		// Слой 3: эскалация в окне недоверия. Гейт — по effectiveMode(): yolo поднимает
+		// off→label, и «пол» не должен делать off строже label (иначе yolo+off эскалирует
+		// install/push, а yolo+label — нет; README: «эскалация, только strict»).
 		const esc = text ? escalationFor(text) : undefined;
-		if (!esc || mode === "label") return;
+		if (!esc || effectiveMode() === "label") return;
 		if (!untrustedSource() && !esc.floor) return;
 		if (!untrustedSource() && esc.floor && !yolo) return; // правка файлов агента без внешнего контента — обычная работа
 
@@ -473,12 +475,15 @@ export default function (pi: ExtensionAPI) {
 		if (event.source === "interactive" || event.source === "rpc") clearUntrusted();
 	};
 
-	if (_isSubagent) {
-		pi.on("before_agent_start", injectRules);
-		pi.on("tool_result", onToolResult);
-		pi.on("tool_call", onToolCall);
-		return;
-	}
+	pi.on("before_agent_start", injectRules);
+	pi.on("tool_result", onToolResult);
+	pi.on("tool_call", onToolCall);
+	// Закрытие окна — на обе ветки, включая субагента: открывает его любой bash с http://
+	// (NET_RE в onToolResult), а без закрывающего хендлера install/push блокировались бы
+	// в субагенте до конца жизни.
+	pi.on("input", onInput);
+
+	if (_isSubagent) return;
 
 	pi.registerFlag("injection-guard-off", {
 		description: "Запустить сессию с выключенным injection-guard (в yolo «пол» защиты остаётся).",
@@ -565,11 +570,6 @@ export default function (pi: ExtensionAPI) {
 			ctx.ui.notify(lines.join("\n"), "info");
 		},
 	});
-
-	pi.on("before_agent_start", injectRules);
-	pi.on("tool_result", onToolResult);
-	pi.on("tool_call", onToolCall);
-	pi.on("input", onInput);
 }
 
 const UNTRUSTED_SECTION = `<untrusted-content>

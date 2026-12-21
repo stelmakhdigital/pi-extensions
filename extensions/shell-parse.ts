@@ -102,6 +102,17 @@ export function headUtility(argv: string[]): string | null {
 const SHELLS = new Set(["sh", "bash", "zsh", "dash", "fish", "ksh"]);
 
 /**
+ * Вложенный скрипт из флага-аргумента: токен после `-c`, включая кластеры
+ * (`bash -lic "..."`). Литеральная проверка на `-c` пропускает `-lic`, и
+ * опасная команда уходит неразобранной — отсюда единый regex для всех.
+ */
+const C_FLAG_RE = /^-[a-zA-Z]*c$/;
+export function shellScriptArg(argv: string[]): string | undefined {
+	const i = argv.findIndex((a, idx) => idx > 0 && typeof a === "string" && C_FLAG_RE.test(a));
+	return i >= 0 ? argv[i + 1] : undefined;
+}
+
+/**
  * Сегменты команды как списки аргументов: физические строки × цепочки (`&&`,
  * `||`, `;`), вложенное `sh -c "..."` разворачивается в те же сегменты
  * (глубина ≤ depth). Это то, по чему надо матчить правила: `echo "rm -rf /"`
@@ -125,8 +136,7 @@ export function commandSegments(command: string, depth = 2, keepVariables = fals
 				const head = headUtility(argv);
 				if (!head || !SHELLS.has(head)) continue;
 				// `bash -c "<скрипт>"`, `bash -lic "<скрипт>"`: аргумент после флага с c
-				const cFlag = argv.findIndex((a, i) => i > 0 && /^-[a-zA-Z]*c$/.test(a));
-				const script = cFlag >= 0 ? argv[cFlag + 1] : undefined;
+				const script = shellScriptArg(argv);
 				if (script) walk(script, level - 1);
 			}
 		}

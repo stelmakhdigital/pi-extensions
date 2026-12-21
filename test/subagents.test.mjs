@@ -2,11 +2,19 @@
  * Unit tests for the subagents extension.
  * Run: node test/subagents.test.mjs
  */
-import { mkdtempSync, mkdirSync, readdirSync, rmSync, writeFileSync, readFileSync, existsSync, unlinkSync, appendFileSync, utimesSync } from "node:fs";
+import { mkdtempSync, mkdirSync, readdirSync, rmSync, writeFileSync, readFileSync, existsSync, unlinkSync, appendFileSync, utimesSync, chmodSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { createJiti } from "jiti";
+
+import { isolateGuardEnv } from "./env.mjs";
+isolateGuardEnv();
+
+// Состояние guard'ов (если какие-то загрузятся) — в изолированный agent dir.
+process.env.PI_CODING_AGENT_DIR = mkdtempSync(join(tmpdir(), `subagents-agentdir-${process.pid}`));
+// Прогон из панели подагента: фабрика расширения в child-режиме ничего не регистрирует.
+delete process.env.PI_SUBAGENTS_CHILD_ID;
 
 const jiti = createJiti(fileURLToPath(import.meta.url));
 const { DEFAULT_CONFIG, loadConfig, persistHandoffPreference } = jiti("../extensions/subagents/config.ts");
@@ -15,7 +23,8 @@ const session = jiti("../extensions/subagents/session.ts");
 const { createTmuxBackend } = jiti("../extensions/subagents/tmux-backend.ts");
 const ext = jiti("../extensions/subagents/index.ts");
 const child = jiti("../extensions/subagents/child.ts");
-const { buildLaunchScript, classifyPhase, waitForShellReady, renderDoctorReport, resultText, nextStallAction, closesSurfacesOnShutdown, paneRecordFile, writePaneRecord, dropPaneRecord, orphanCandidate, trailPointsToForeignPane, sweepPaneRecords, isShellCmd, ORPHAN_GRACE_MS, SWEEP_MAX_CLOSES } = ext;
+const sandboxState = jiti("../extensions/sandbox-state.ts");
+const { buildLaunchScript, classifyPhase, waitForShellReady, renderDoctorReport, resultText, nextStallAction, closesSurfacesOnShutdown, paneRecordFile, writePaneRecord, dropPaneRecord, orphanCandidate, trailPointsToForeignPane, sweepPaneRecords, isShellCmd, ORPHAN_GRACE_MS, SWEEP_MAX_CLOSES, readExitSidecar, unlinkExitSidecar, runTmuxHandoff } = ext;
 
 const results = [];
 async function check(name, fn) {
@@ -860,9 +869,116 @@ await check("widget: рамка — все строки одной ширины 
 	}
 });
 
+// ── sandbox-мост: дети стартуют без расширений → спавн в песочнице блокируется ──
+
+await check("sandbox gate: spawn_agent/resume_agent блокируются при активной песочнице", async () => {
+	const handlers = {};
+	const api = {
+		handlers,
+		on: (event, fn) => { handlers[event] = fn; },
+		registerFlag: () => {},
+		registerTool: () => {},
+		registerCommand: () => {},
+		registerMessageRenderer: () => {},
+		getFlag: () => false,
+	};
+	ext.default(api);
+	const h = handlers.tool_call;
+	assert(h, "у subagents нет обработчика tool_call");
+	const ctx = { hasUI: false, cwd: tmp, ui: { notify: () => {}, setStatus: () => {} } };
+
+	sandboxState.registerSandboxProbe(() => true);
+	const spawn = await h({ toolName: "spawn_agent", input: { task: "x" } }, ctx);
+	assert(spawn?.block === true, "spawn_agent не заблокирован при активной песочнице: " + JSON.stringify(spawn));
+	assert(/--no-extensions/.test(spawn.reason) && /песочниц/i.test(spawn.reason), "reason непонятный: " + spawn.reason);
+	const resume = await h({ toolName: "resume_agent", input: { sessionPath: "/x.jsonl" } }, ctx);
+	assert(resume?.block === true, "resume_agent не заблокирован при активной песочнице: " + JSON.stringify(resume));
+	// чужие инструменты обработчик не трогает даже с изоляцией
+	assert((await h({ toolName: "bash", input: { command: "ls" } }, ctx)) === undefined, "заблокирован bash");
+
+	sandboxState.registerSandboxProbe(() => false);
+	assert((await h({ toolName: "spawn_agent", input: { task: "x" } }, ctx)) === undefined, "spawn заблокирован без песочницы");
+	assert((await h({ toolName: "resume_agent", input: { sessionPath: "/x.jsonl" } }, ctx)) === undefined, "resume заблокирован без песочницы");
+	// нет предиката (sandbox не загружен) = не блокируем; возвращаем выключенный,
+	// чтобы не оставить сбойный probe для последующих проверок
+	sandboxState.registerSandboxProbe(() => false);
+});
+
 // ── cleanup ──
 
 rmSync(tmp, { recursive: true, force: true });
+
+await check("tmux: batchStatus при сбое tmux бросает, а не возвращает «все мертвы»", async () => {
+	const { runner } = fakeRunner({ "list-panes": new Error("tmux down") });
+	const be = createTmuxBackend({ runner, env: { TMUX: "x" } });
+	let threw = false;
+	try {
+		await be.batchStatus([{ kind: "pane", target: "%1" }]);
+	} catch {
+		threw = true;
+	}
+	assert(threw, "сбой exec обязан всплыть: молчаливый all-false убивает живые панели");
+});
+
+await check("sidecar: чтение НЕ удаляет файл; unlink — отдельный шаг", () => {
+	const dir = mkdtempSync(join(tmpdir(), "sub-sidecar-"));
+	const sf = join(dir, "s.jsonl");
+	writeFileSync(`${sf}.exit`, JSON.stringify({ type: "done", exitCode: 0 }));
+	const sc = readExitSidecar(sf);
+	assert(sc && sc.type === "done", "сайдкар прочитан");
+	assert(existsSync(`${sf}.exit`), "после чтения файл цел — удаление только после успешной обработки");
+	unlinkExitSidecar(sf);
+	assert(!existsSync(`${sf}.exit`), "явный unlink удаляет");
+	rmSync(dir, { recursive: true, force: true });
+});
+
+await check("sweep: close вернул false (панель жива) — след остаётся", () => {
+	const dir = mkdtempSync(join(tmpdir(), "sub-sweep-keep-"));
+	const p = join(dir, "job-a1.pane");
+	writeFileSync(p, "%1\n");
+	utimesSync(p, new Date(0), new Date(0));
+	const panes = new Map([["%1", { dead: false, cmd: "zsh", createdSec: 1, watched: false }]]);
+	const closed = sweepPaneRecords(dir, panes, Date.now(), 120_000, "", isShellCmd, () => false);
+	assert(closed.length === 0 && existsSync(p), `close подтверждён не будет — след должен остаться, closed=${JSON.stringify(closed)}`);
+	rmSync(dir, { recursive: true, force: true });
+});
+
+await check("handoff: tmux new-session синхронно; сбой — без shutdown, успех — с env-guard", () => {
+	const dir = mkdtempSync(join(tmpdir(), "sub-handoff-"));
+	const log = join(dir, "log");
+	const bin = join(dir, "bin");
+	mkdirSync(bin);
+	const shim = join(bin, "tmux");
+	writeFileSync(
+		shim,
+		`#!/bin/sh\necho "ARGS:$* ENV:\${PI_SUBAGENTS_TMUX_HANDOFF:-none}" >> "${log}"\n[ "$HANDOFF_FAIL" = 1 ] && exit 1\nexit 0\n`,
+	);
+	chmodSync(shim, 0o755);
+	const mk = (fail) => {
+		let shutdown = false;
+		const notes = [];
+		process.env.PATH = `${bin}:${process.env.PATH}`;
+		process.env.HANDOFF_FAIL = fail ? "1" : "";
+		try {
+			runTmuxHandoff(
+				{ ui: { notify: (t) => notes.push(t) }, shutdown: () => { shutdown = true; }, sessionManager: { getSessionFile: () => null } },
+				{ tmux: { sessionName: "pi-handoff-test", sessionCommand: "pi --session /tmp/x.jsonl", handoff: "ask" } },
+			);
+		} finally {
+			process.env.PATH = process.env.PATH.replace(`${bin}:`, "");
+		}
+		return { shutdown, notes };
+	};
+	const fail = mk(true);
+	assert(!fail.shutdown && fail.notes.some((n) => /handoff failed/i.test(n)), `сбой tmux: shutdown запрещён, notes=${JSON.stringify(fail.notes)}`);
+	const ok = mk(false);
+	const logTxt = existsSync(log) ? readFileSync(log, "utf8") : "";
+	assert(ok.shutdown, "успех: shutdown вызван");
+	assert(/ARGS:[^\n]*new-session -d -A/.test(logTxt), `tmux вызван с new-session -d -A: ${logTxt}`);
+	assert(/ENV:1/.test(logTxt), `guard-env проброшен ребёнку: ${logTxt}`);
+	rmSync(dir, { recursive: true, force: true });
+});
+
 console.log(results.join("\n"));
 const failed = results.filter((r) => r.startsWith("FAIL"));
 process.exit(failed.length ? 1 : 0);

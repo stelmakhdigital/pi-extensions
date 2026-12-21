@@ -14,7 +14,7 @@
  * nothing in child sessions (PI_SUBAGENTS_CHILD_ID guard) — recursive spawns
  * are impossible by construction.
  */
-import { execFile, spawn as spawnProcess } from "node:child_process";
+import { execFile, execFileSync, spawn as spawnProcess } from "node:child_process";
 import { existsSync, mkdirSync, readdirSync, readFileSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { join } from "node:path";
@@ -46,6 +46,7 @@ import {
 import { EMPTY_CHILD_USAGE, createChildSession, lastAssistantText, readChildUsage, sessionsRootFor } from "./session.ts";
 import { readJson as readJsonSafe } from "../json-store.ts";
 import { isYolo } from "../yolo-mode.ts";
+import { sandboxIsolates } from "../sandbox-state.ts";
 
 const CHILD_SCRIPT = fileURLToPath(new URL("./child.ts", import.meta.url));
 const PARENT_SCRIPT = fileURLToPath(new URL("./index.ts", import.meta.url));
@@ -225,14 +226,18 @@ function readSnapshot(file: string, childId: string): ActivitySnapshot | undefin
 	return data as ActivitySnapshot;
 }
 
-function readExitSidecar(sessionFile: string): ExitSidecar | undefined {
-	const file = `${sessionFile}.exit`;
-	const data = readJsonSafe<Partial<ExitSidecar>>(file);
+export function readExitSidecar(sessionFile: string): ExitSidecar | undefined {
+	const data = readJsonSafe<Partial<ExitSidecar>>(`${sessionFile}.exit`);
 	if (!data || (data.type !== "done" && data.type !== "ping" && data.type !== "error")) return undefined;
-	try {
-		unlinkSync(file);
-	} catch {}
 	return data as ExitSidecar;
+}
+
+/** Сайдкар снимается только после УСПЕШНОЙ обработки: бросок в finishSubagent
+ *  иначе терял результат навсегда (файл удалён, повторного чтения нет). */
+export function unlinkExitSidecar(sessionFile: string): void {
+	try {
+		unlinkSync(`${sessionFile}.exit`);
+	} catch {}
 }
 
 function artifactDir(): string | undefined {
@@ -330,9 +335,6 @@ async function finishSubagent(r: RunningSubagent, sidecar: ExitSidecar | { type:
 		if (!(await ensureBackend().isAlive(r.surface))) dropPaneRecord(r);
 	}
 
-	running.delete(r.id);
-	updateWidget();
-
 	const details: SubagentResultDetails = {
 		status,
 		name: r.name,
@@ -355,6 +357,9 @@ async function finishSubagent(r: RunningSubagent, sidecar: ExitSidecar | { type:
 	);
 
 	// Steer the result into the parent session and wake the agent.
+	// Доставка — последний необратимый шаг: запись убирается из running только
+	// после неё, иначе бросок в sendMessage терял ребёнка и сайдкар навсегда
+	// (вызывающий по catch откатывает finished и повторяет на следующем тике).
 	piRef?.sendMessage(
 		{
 			customType: RESULT_CUSTOM_TYPE,
@@ -364,6 +369,9 @@ async function finishSubagent(r: RunningSubagent, sidecar: ExitSidecar | { type:
 		},
 		{ triggerTurn: true, deliverAs: "steer" },
 	);
+
+	running.delete(r.id);
+	updateWidget();
 }
 
 function readLinesSafe(file: string): string[] {
@@ -536,7 +544,7 @@ export function sweepPaneRecords(
 	graceMs: number,
 	selfPane: string,
 	isShell: (cmd: string) => boolean,
-	close: (paneId: string, trailFile: string, ageMs: number) => void,
+	close: (paneId: string, trailFile: string, ageMs: number) => boolean | void,
 	livePanes?: Set<string>,
 ): string[] {
 	const closed: string[] = [];
@@ -567,7 +575,13 @@ export function sweepPaneRecords(
 			continue;
 		}
 		if (!orphanCandidate({ paneId, nowMs, ageMs, graceMs, selfPane, panes, isShell, livePanes })) continue;
-		try { close(paneId, f, ageMs); } catch { continue; } // close упал — след остаётся, попробуем в следующий свип
+		let closedNow: boolean | void;
+		try {
+			closedNow = close(paneId, f, ageMs);
+		} catch {
+			continue;
+		} // close упал — след остаётся, попробуем в следующий свип
+		if (closedNow === false) continue; // close сам снимет след после подтверждения смерти панели
 		try { unlinkSync(file); } catch {}
 		closed.push(paneId);
 	}
@@ -607,9 +621,18 @@ async function sweepOrphanPanes(): Promise<void> {
 			void b.captureTail({ kind: "pane", target: paneId }, 8).then((tail) => {
 				ctx.ui.notify(`subagents: закрыл панель ${paneId} (${who}): pi вышел ${Math.max(1, Math.round(ageMs / 60_000))} мин назад · ${tail.trimEnd().split("\n").slice(-3).join(" \u23ce ")}`, "info");
 			});
-			// shortcut: close() глотает ошибки kill-pane, так что «не закрылось» отсюда неотличимо —
-			// след снимается всегда; upgrading: сверять список панелей после close.
-			void b.close({ kind: "pane", target: paneId });
+			// shortcut был: close глотает ошибки kill-pane, след снимался всегда —
+			// живая панель без следа становилась невидима уборщику навсегда.
+			// Теперь след снимается только после подтверждения отсутствия панели;
+			// не подтвердилось — след жив, следующий свип повторит попытку.
+			void (async () => {
+				await b.close({ kind: "pane", target: paneId });
+				if (await b.isAlive({ kind: "pane", target: paneId })) return;
+				try {
+					unlinkSync(join(dir, trailFile));
+				} catch {}
+			})().catch(() => {});
+			return false;
 		}, livePanes);
 	} finally {
 		sweepInFlight = false;
@@ -632,11 +655,13 @@ async function watchTick(): Promise<void> {
 	}
 
 	const now = Date.now();
-	let statuses: Map<string, boolean> = new Map();
+	let statuses: Map<string, boolean> | null = null;
 	try {
 		statuses = await ensureBackend().batchStatus(live.map((r) => r.surface));
 	} catch {
-		statuses = new Map();
+		// tmux не ответил: в этом тике решений о смерти не принимаем —
+		// один неудачный exec не должен хоронить живые панели.
+		statuses = null;
 	}
 
 	for (const r of live) {
@@ -661,15 +686,38 @@ async function watchTick(): Promise<void> {
 
 		const sidecar = readExitSidecar(r.sessionFile);
 		if (sidecar) {
-			void finishSubagent(r, sidecar, "sidecar").catch(() => {});
+			// Сначала обработка, потом снятие файла: при броске finished откатывается,
+			// сайдкар цел — следующий тик повторит доставку.
+			finishSubagent(r, sidecar, "sidecar")
+				.then(() => unlinkExitSidecar(r.sessionFile))
+				.catch(() => {
+					r.finished = false;
+				});
 			continue;
 		}
 
-		const alive = statuses.get(r.surface.target) ?? false;
-		if (!alive) {
-			// Surface gone without a sidecar: crash path.
-			void finishSubagent(r, { type: "error", exitCode: 1, errorMessage: "Sub-agent surface disappeared before it reported completion." }, "crash").catch(() => {});
-			continue;
+		if (statuses) {
+			let alive = statuses.get(r.surface.target) ?? false;
+			if (!alive) {
+				// Негатив батча перепроверяем отдельным снимком: решение «ребёнок
+				// разбился» стоит живой панели с оплаченной работой, а isAlive
+				// глотает сбои, поэтому берём тот же batchStatus — он бросает при
+				// недоступном tmux, и тогда считаем живым до следующего тика.
+				try {
+					const recheck = await ensureBackend().batchStatus([r.surface]);
+					alive = recheck.get(r.surface.target) ?? false;
+				} catch {
+					alive = true;
+				}
+			}
+			if (!alive) {
+				// Surface gone without a sidecar: crash path.
+				finishSubagent(r, { type: "error", exitCode: 1, errorMessage: "Sub-agent surface disappeared before it reported completion." }, "crash")
+					.catch(() => {
+						r.finished = false;
+					});
+				continue;
+			}
 		}
 
 		r.phase = classifyPhase(r, now, config.watchdog.snapshotStaleMs);
@@ -713,7 +761,9 @@ async function watchTick(): Promise<void> {
 						? { type: "done", exitCode: 0 }
 						: { type: "error", exitCode: code, errorMessage: `Sub-agent process exited with code ${code}${summary ? "" : " and no final output"}.` },
 					"sentinel",
-				).catch(() => {});
+				).catch(() => {
+					r.finished = false;
+				});
 			}
 		}
 	}
@@ -990,9 +1040,7 @@ function handoffPossible(ctx: ExtensionContext): boolean {
 	);
 }
 
-function runTmuxHandoff(ctx: ExtensionContext): void {
-	const config = configRef;
-	if (!config) return;
+function runTmuxHandoffInner(ctx: ExtensionContext, config: SubagentsConfig): void {
 	const sessionName = config.tmux.sessionName;
 	// Prefer the explicit session file (deterministic continuation) over
 	// "most recent session in cwd" — the latter can be a stale/foreign session.
@@ -1001,18 +1049,24 @@ function runTmuxHandoff(ctx: ExtensionContext): void {
 	if (sessionFile && existsSync(sessionFile)) {
 		sessionCommand = `pi --session ${quote(sessionFile)}`;
 	}
-	const script =
-		`sleep 0.3; exec env ${HANDOFF_GUARD_ENV}=1 tmux new-session -d -A -s ${quote(sessionName)} ${quote(sessionCommand)}`;
+	// tmux вызывается СИНХРОННО до shutdown pi: у detached spawn провал
+	// new-session был невидим (child.on("error") глушён, sleep 0.3 до exec),
+	// и пользователь терял сессию с обещанием «session continues».
 	try {
-		const child = spawnProcess("bash", ["-c", script], { stdio: "inherit", detached: true });
-		child.on("error", () => {});
-		child.unref();
+		execFileSync("env", [`${HANDOFF_GUARD_ENV}=1`, "tmux", "new-session", "-d", "-A", "-s", sessionName, sessionCommand], { stdio: "inherit" });
 	} catch (err) {
 		ctx.ui.notify(`subagents: tmux handoff failed: ${(err as Error).message}`, "error");
 		return;
 	}
 	ctx.ui.notify("Restarting pi inside tmux — the session continues...", "info");
 	ctx.shutdown();
+}
+
+/** Seam для тестов: config передаётся явно, по умолчанию — живой configRef. */
+export function runTmuxHandoff(ctx: ExtensionContext, config?: SubagentsConfig): void {
+	const cfg = config ?? configRef;
+	if (!cfg) return;
+	runTmuxHandoffInner(ctx, cfg);
 }
 
 async function maybeHandoff(ctx: ExtensionContext): Promise<void> {
@@ -1187,6 +1241,23 @@ export default function subagentsExtension(pi: ExtensionAPI): void {
 		// session_start). Новая/открытая сессия — другая беседа: панели не трогаем,
 		// но результат вернуть некуда, поэтому снимаем учёт.
 		if (event.reason === "new" || event.reason === "resume") running.clear();
+	});
+
+	// Дети стартуют с --no-extensions (см. buildLaunchScript): sandbox/bash-guard
+	// в них не загружены, и их bash пошёл бы мимо песочницы родителя. Пока
+	// предикат sandbox-state говорит «изолируем» (уровень dev/untrusted, бэкенд
+	// жив, не yolo), спавн и resume блокируем — иначе уровень обходится одной
+	// делегацией ребёнку. Пользовательские /spawn /iterate /plan не трогаем:
+	// человек сам решает, поднимать ли ребёнка в той же песочнице вручную.
+	pi.on("tool_call", async (event, ctx) => {
+		if (event.toolName !== "spawn_agent" && event.toolName !== "resume_agent") return;
+		if (!sandboxIsolates(ctx)) return;
+		return {
+			block: true,
+			reason:
+				"Дочерние pi стартуют без расширений (--no-extensions) и прошли бы мимо песочницы. " +
+				"Подними ребёнка вручную в той же песочнице или отключи уровень /sandbox off.",
+		};
 	});
 
 	pi.registerTool({
