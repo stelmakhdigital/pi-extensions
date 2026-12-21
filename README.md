@@ -167,7 +167,7 @@ pi update --extensions   # обновить пакеты (подтянет ак�
 
 Привязка к ветке = «latest»: в пакет попадают все свежие коммиты.
 Если нужна закреплённая версия — ставь тег или хеш коммита:
-`pi install git:github.com/stelmakhdigital/pi-extensions@v0.4.1`.
+`pi install git:github.com/stelmakhdigital/pi-extensions@v0.6.0`.
 Обновление фиксированного тега `pi update` не поднимает (fetch идёт `--no-tags`) —
 нужен повторный `pi install ...@<новый тег>`.
 
@@ -346,8 +346,9 @@ tmux (`tmux new -A -s pi 'pi'`); вне tmux при старте предлож�
 # symlink (копирует при желании — то же самое)
 mkdir -p ~/.pi/agent/skills
 git clone --depth 1 https://github.com/stelmakhdigital/pi-extensions /tmp/pi-ext
-for s in /tmp/pi-ext/skills/*/; do          # все скиллы пакета, список не устаревает
-  ln -sfn "${s%/}" ~/.pi/agent/skills/"$(basename "$s")"
+ln -sfn /tmp/pi-ext/skills/session-insights ~/.pi/agent/skills/session-insights
+for s in ui-design ui-review polish-loop; do
+  ln -sfn "/tmp/pi-ext/skills/$s" ~/.pi/agent/skills/"$s"
 done
 ```
 
