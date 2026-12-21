@@ -24,7 +24,7 @@ const { createTmuxBackend } = jiti("../extensions/subagents/tmux-backend.ts");
 const ext = jiti("../extensions/subagents/index.ts");
 const child = jiti("../extensions/subagents/child.ts");
 const sandboxState = jiti("../extensions/sandbox-state.ts");
-const { buildLaunchScript, classifyPhase, waitForShellReady, renderDoctorReport, resultText, nextStallAction, closesSurfacesOnShutdown, paneRecordFile, writePaneRecord, dropPaneRecord, orphanCandidate, trailPointsToForeignPane, sweepPaneRecords, isShellCmd, ORPHAN_GRACE_MS, SWEEP_MAX_CLOSES, readExitSidecar, unlinkExitSidecar, runTmuxHandoff } = ext;
+const { buildLaunchScript, classifyPhase, waitForShellReady, renderDoctorReport, resultText, nextStallAction, closesSurfacesOnShutdown, paneRecordFile, writePaneRecord, dropPaneRecord, orphanCandidate, trailPointsToForeignPane, sweepPaneRecords, sweepForeignTrails, isShellCmd, ORPHAN_GRACE_MS, SWEEP_MAX_CLOSES, readExitSidecar, unlinkExitSidecar, runTmuxHandoff } = ext;
 
 const results = [];
 async function check(name, fn) {
@@ -551,9 +551,9 @@ await check("pane record путь и цикл", () => {
 	const dir = mkdtempSync(join(tmpdir(), "sub-pane-"));
 	const r = { id: "a1", activityFile: join(dir, "repro-a1.activity.json") };
 	writePaneRecord(r, "%42");
-	assert(readFileSync(join(dir, "repro-a1.pane"), "utf8").trim() === "%42", "содержимое — pane id");
+	assert(readFileSync(join(dir, "repro-a1.pane"), "utf8").split("\n")[0] === "%42", "первая строка — pane id");
 	writePaneRecord(r, "%43");
-	assert(readFileSync(join(dir, "repro-a1.pane"), "utf8").trim() === "%43", "повторная запись перезаписывает");
+	assert(readFileSync(join(dir, "repro-a1.pane"), "utf8").split("\n")[0] === "%43", "повторная запись перезаписывает");
 	dropPaneRecord(r);
 	dropPaneRecord(r);
 	assert(!existsSync(join(dir, "repro-a1.pane")), "удалено");
@@ -907,6 +907,62 @@ await check("sandbox gate: spawn_agent/resume_agent блокируются пр�
 // ── cleanup ──
 
 rmSync(tmp, { recursive: true, force: true });
+
+await check("след: строка 1 — панель, строка 2 — pid родителя; свип читает такие следы", () => {
+	const dir = mkdtempSync(join(tmpdir(), "sub-trail-pid-"));
+	const af = join(dir, "x.activity.json");
+	writePaneRecord({ activityFile: af }, "%42");
+	const raw = readFileSync(paneRecordFile(af), "utf8").trim().split("\n");
+	assert(raw[0] === "%42", `первая строка ${raw[0]}`);
+	assert(/^\d+$/.test(raw[1] ?? "") && Number(raw[1]) === process.pid, `pid-строка: ${JSON.stringify(raw[1])}`);
+	utimesSync(paneRecordFile(af), new Date(0), new Date(0));
+	const panes = new Map([["%42", { dead: false, cmd: "zsh", createdSec: 1, watched: false }]]);
+	const closed = sweepPaneRecords(dir, panes, Date.now(), 120_000, "", isShellCmd, () => true);
+	assert(closed.join() === "%42", `pid-след разобран свипом, closed=${JSON.stringify(closed)}`);
+	rmSync(dir, { recursive: true, force: true });
+});
+
+await check("foreign-следы: мёртвый родитель закрыт, живой и без-pid — не тронуты", () => {
+	const root = mkdtempSync(join(tmpdir(), "sub-foreign-"));
+	const mkTrail = (name, pane, pid) => {
+		const d = join(root, name.split("-")[0]);
+		mkdirSync(d, { recursive: true });
+		const f = join(d, `${name}.pane`);
+		writeFileSync(f, pid === undefined ? `${pane}\n` : `${pane}\n${pid}\n`);
+		utimesSync(f, new Date(0), new Date(0));
+		return f;
+	};
+	const tDead = mkTrail("dead-job-a1", "%1", 999999);
+	const tAlive = mkTrail("alive-job-b1", "%2", process.pid);
+	const tLegacy = mkTrail("legacy-job-c1", "%3");
+	mkdirSync(join(root, "self"), { recursive: true });
+	const panes = new Map([
+		["%1", { dead: false, cmd: "zsh", createdSec: 1, watched: false }],
+		["%2", { dead: false, cmd: "zsh", createdSec: 1, watched: false }],
+		["%3", { dead: false, cmd: "zsh", createdSec: 1, watched: false }],
+	]);
+	const calls = [];
+	const closed = sweepForeignTrails(
+		root,
+		"self",
+		panes,
+		Date.now(),
+		120_000,
+		"",
+		isShellCmd,
+		(pid) => pid === process.pid,
+		new Set(),
+		(id, _f, ageMs) => {
+			calls.push(id);
+			assert(typeof ageMs === "number" && ageMs > 0, "возраст доехал");
+			return true;
+		},
+	);
+	assert(closed.join() === "%1", `закрыт только мёртвый родитель: ${JSON.stringify(closed)}`);
+	assert(!existsSync(tDead), "след мёртвого снят (close=true)");
+	assert(existsSync(tAlive) && existsSync(tLegacy), "живой родитель и legacy-формат — следы целы");
+	rmSync(root, { recursive: true, force: true });
+});
 
 await check("tmux: batchStatus при сбое tmux бросает, а не возвращает «все мертвы»", async () => {
 	const { runner } = fakeRunner({ "list-panes": new Error("tmux down") });

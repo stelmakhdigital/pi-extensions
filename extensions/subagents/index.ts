@@ -848,6 +848,7 @@ export {
 	orphanCandidate,
 	paneRecordFile,
 	SHELL_COMMANDS,
+	sweepForeignTrails,
 	sweepPaneRecords,
 	SWEEP_MAX_CLOSES,
 	trailPointsToForeignPane,

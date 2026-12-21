@@ -5,7 +5,7 @@
  * передаются параметром, без импорта index.ts).
  */
 import { readdirSync, readFileSync, statSync, unlinkSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { join, basename } from "node:path";
 import type { MuxBackend, PaneInfo, RunningSubagent } from "./types.ts";
 
 /** Путь следа: у пути активности суффикс `.activity.json` заменяется на `.pane`; в файле одна строка — pane id. */
@@ -20,7 +20,9 @@ export function paneRecordFile(activityFile: string): string {
  */
 export function writePaneRecord(r: { activityFile: string }, paneId: string): void {
 	try {
-		writeFileSync(paneRecordFile(r.activityFile), `${paneId}\n`, "utf8");
+		// строка 1 — панель, строка 2 — pid родителя: чужой свип по pid решает,
+		// что родитель умер (SIGKILL) и след больше никто не снимет.
+		writeFileSync(paneRecordFile(r.activityFile), `${paneId}\n${process.pid}\n`, "utf8");
 	} catch {}
 }
 
@@ -112,7 +114,8 @@ export function sweepPaneRecords(
 		let paneId = "";
 		let ageMs = 0;
 		try {
-			paneId = readFileSync(file, "utf8").trim();
+			// первая строка — панель; вторая (pid родителя) здесь не нужна — свой свип
+			paneId = readFileSync(file, "utf8").split("\n")[0].trim();
 			if (!/^%\d+$/.test(paneId)) continue; // побитый след: ни панели, ни файла не касаемся
 			ageMs = nowMs - statSync(file).mtimeMs;
 		} catch {
@@ -137,6 +140,86 @@ export function sweepPaneRecords(
 		if (closedNow === false) continue; // close сам снимет след после подтверждения смерти панели
 		try { unlinkSync(file); } catch {}
 		closed.push(paneId);
+	}
+	return closed;
+}
+
+/** Жив ли процесс (signal 0): EPERM — чужой, но живой. PID переиспользован
+ *  новым процессом — «живой», след переживёт ещё один свип: безопасная сторона. */
+function pidAlive(pid: number): boolean {
+	try {
+		process.kill(pid, 0);
+		return true;
+	} catch (e) {
+		return (e as NodeJS.ErrnoException).code === "EPERM";
+	}
+}
+
+/**
+ * Следы ДРУГИХ сессий этого проекта (root — каталог artifacts/, selfId — наш id
+ * сессии): если родитель следа мёртв (SIGKILL — shutdown не отработал), его
+ * панели-дети останутся сиротами навсегда, уберём мы. Живой родитель — след
+ * чужой, не трогаем; legacy-след без pid — родителя не доказать, не трогаем.
+ */
+export function sweepForeignTrails(
+	root: string,
+	selfId: string,
+	panes: Map<string, PaneInfo>,
+	nowMs: number,
+	graceMs: number,
+	selfPane: string,
+	isShell: (cmd: string) => boolean,
+	isPidAlive: (pid: number) => boolean,
+	livePanes: Set<string>,
+	close: (paneId: string, trailFile: string, ageMs: number) => boolean | void,
+): string[] {
+	const closed: string[] = [];
+	let sessions: string[] = [];
+	try {
+		sessions = readdirSync(root).filter((d) => d !== selfId);
+	} catch {
+		return closed;
+	}
+	for (const s of sessions) {
+		let files: string[] = [];
+		const dir = join(root, s);
+		try {
+			files = readdirSync(dir).filter((f) => f.endsWith(".pane"));
+		} catch {
+			continue;
+		}
+		for (const f of files) {
+			const file = join(dir, f);
+			let paneId = "";
+			let pid = 0;
+			let ageMs = 0;
+			try {
+				const lines = readFileSync(file, "utf8").split("\n");
+				paneId = (lines[0] ?? "").trim();
+				pid = Number((lines[1] ?? "").trim());
+				if (!/^%\d+$/.test(paneId) || !Number.isInteger(pid) || pid <= 0) continue; // legacy/побитый — не трогаем
+				if (isPidAlive(pid)) continue; // живой родитель следит сам
+				ageMs = nowMs - statSync(file).mtimeMs;
+			} catch {
+				continue;
+			}
+			if (!panes.has(paneId)) {
+				try { unlinkSync(file); } catch {} // панели нет — след долой
+				continue;
+			}
+			const p = panes.get(paneId)!;
+			if (trailPointsToForeignPane(p, nowMs, ageMs)) continue; // под следом свежая чужая панель — не наша
+			if (!orphanCandidate({ paneId, nowMs, ageMs, graceMs, selfPane, panes, isShell, livePanes })) continue;
+			let closedNow: boolean | void;
+			try {
+				closedNow = close(paneId, `${s}/${f}`, ageMs);
+			} catch {
+				continue;
+			}
+			if (closedNow === false) continue;
+			try { unlinkSync(file); } catch {}
+			closed.push(paneId);
+		}
 	}
 	return closed;
 }
@@ -173,7 +256,8 @@ export async function sweepOrphanPanes(
 			[...running.values()].filter((r) => !r.finished && r.surface.target).map((r) => r.surface.target),
 		);
 		let quota = SWEEP_MAX_CLOSES;
-		sweepPaneRecords(dir, panes, Date.now(), ORPHAN_GRACE_MS, self, isShellCmd, (paneId, trailFile, ageMs) => {
+		const now = Date.now();
+		const closeCb = (baseDir: string) => (paneId: string, trailFile: string, ageMs: number) => {
 			if (quota-- <= 0) throw new Error("квота свипа исчерпана — остаток в следующий свип");
 			const who = trailFile.replace(/\.pane$/, "").replace(/-[^-]+$/, "");
 			// capture-pane до kill-pane: бэкенд выполняет tmux-вызов синхронно внутри, поэтому
@@ -189,11 +273,15 @@ export async function sweepOrphanPanes(
 				await b.close({ kind: "pane", target: paneId });
 				if (await b.isAlive({ kind: "pane", target: paneId })) return;
 				try {
-					unlinkSync(join(dir, trailFile));
+					unlinkSync(join(baseDir, trailFile));
 				} catch {}
 			})().catch(() => {});
 			return false;
-		}, livePanes);
+		};
+		sweepPaneRecords(dir, panes, now, ORPHAN_GRACE_MS, self, isShellCmd, closeCb(dir), livePanes);
+		// Следы других сессий этого проекта: родитель мёртв (pid) — его сироты
+		// больше никто не уберёт, живой — не трогаем.
+		sweepForeignTrails(join(dir, ".."), basename(dir), panes, now, ORPHAN_GRACE_MS, self, isShellCmd, pidAlive, livePanes, closeCb(join(dir, "..")));
 	} finally {
 		sweepInFlight = false;
 	}
