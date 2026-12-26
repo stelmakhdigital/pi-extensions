@@ -41,7 +41,8 @@
       "extensions/subagents/index.ts",
       "extensions/sandbox/index.ts",
       "extensions/gen-speed/index.ts",
-      "extensions/toolcall-heal/index.ts"
+      "extensions/toolcall-heal/index.ts",
+      "extensions/system-rules/index.ts"
     ],
     "skills": [
       "skills/backend-review",
