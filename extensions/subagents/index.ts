@@ -39,7 +39,7 @@ import { classifyPhase, nextStallAction, nextTimeoutAction, shouldCheckSentinel,
 import { dropPaneRecord, sweepOrphanPanes } from "./orphans.ts";
 import { finishSubagent, readLinesSafe, readSnapshot, readExitSidecar, unlinkExitSidecar, recent, RESULT_CUSTOM_TYPE } from "./completion.ts";
 import { invalidateWidget, renderDoctorReport, renderStatusReport, updateWidget, type DoctorCheck } from "./render.ts";
-import { HANDOFF_GUARD_ENV, maybeHandoff } from "./handoff.ts";
+import { HANDOFF_GUARD_ENV, maybeHandoff, closesSurfacesOnShutdown } from "./handoff.ts";
 import { isDisabledFlag, setSpawnHooks, spawnAgentInternal, type SpawnParams } from "./spawn.ts";
 import { execFileAsync, formatElapsedMs, formatTokens } from "./util.ts";
 import { sandboxIsolates } from "../sandbox-state.ts";

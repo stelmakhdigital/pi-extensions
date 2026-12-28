@@ -248,7 +248,11 @@ v2-чек-лист (2026-09-24):
     фазы worker → reviewer.
 13. Умный shell-ready: спавн на медленном shell (login-баннер) не теряет launch.
 
-v4-чек-лист (ручной прогон в tmux + вне tmux):
+v4-чек-лист:
+14–16 проверены живым прогоном 2026-12-28 (headless-цикл с моделью: launch →
+--print → sidecar done → снапшот; попутно найден и исправлен регресс разбиения —
+`session_shutdown` падал с ReferenceError и не закрывал панели при выходе).
+Пункты 17–21 — ручные:
 14. Вне tmux (`handoff: never` по дефолту): spawn → ребёнок headless-процессом,
     результат пришёл, `*.launch.sh.log` непустой.
 15. `surface: auto` в tmux: spawn → панель (как раньше); interactive-спавн вне

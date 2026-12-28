@@ -171,6 +171,10 @@ export function buildLaunchScript(opts: {
 	/** Headless children watch this pid and exit when it dies (no pane to keep them);
 	 *  tmux children intentionally survive a parent crash, so the var stays unset there. */
 	parentPid?: number;
+	/** Headless children have no TTY: run pi in explicit print mode (`--print`).
+	 *  Without a flag pi falls back implicitly; the child contract (turn → sidecar → exit)
+	 *  is exactly the print-mode contract. Panes keep the interactive TUI. */
+	print?: boolean;
 }): string {
 	const { r, def, params, childCwd, model, systemPromptFile, childSessionFile, resumeMessage, autoExit } = opts;
 	const skills = (params.skills ?? def?.skills ?? "")
@@ -179,6 +183,7 @@ export function buildLaunchScript(opts: {
 		.filter(Boolean);
 
 	const parts: string[] = ["pi", "--session", childSessionFile, "-e", CHILD_SCRIPT];
+	if (opts.print) parts.push("--print");
 	// Deterministic child environment: global extensions can block the child
 	// (trust dialogs, interactive prompts) and are a recursion surface. Switch
 	// to "all" via config child.extensions when the sub-agent needs them.
@@ -324,6 +329,7 @@ export async function spawnAgentInternal(params: SpawnParams, pi: ExtensionAPI):
 					autoExit: r.autoExit,
 					childExtensions: config.child?.extensions,
 					parentPid: sel.backendId === "headless" ? process.pid : undefined,
+					print: sel.backendId === "headless",
 				}),
 			{ backend, shellReadyMs: config.tmux.shellReadyMs },
 		);
@@ -422,6 +428,7 @@ export async function spawnAgentInternal(params: SpawnParams, pi: ExtensionAPI):
 				autoExit,
 				childExtensions: config.child?.extensions,
 				parentPid: sel.backendId === "headless" ? process.pid : undefined,
+				print: sel.backendId === "headless",
 			});
 		},
 		{ backend, unlinkOnSurfaceFail: session.file, shellReadyMs: config.tmux.shellReadyMs, onRollback: worktree && worktreeRoot ? () => removeWorktree(worktree!, worktreeRoot!) : undefined },

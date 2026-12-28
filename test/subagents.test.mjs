@@ -1268,6 +1268,26 @@ await check("child: мёртвый родитель (headless-сторож) — 
 	assert(aliveRes.out.includes("ALIVE") && aliveRes.code === 0, `живой родитель: обычный путь (${JSON.stringify(aliveRes.out)})`);
 });
 
+await check("launch script: headless — --print (нет TTY), pane — интерактив", () => {
+	const headless = buildLaunchScript({ r: makeRunning(), def: undefined, params: { task: "x" }, childCwd: "/p", model: undefined, childSessionFile: "/s.jsonl", autoExit: true, parentPid: 1, print: true });
+	assert(/pi [^\n]*--print/.test(headless), `--print в headless: ${headless.split("\n")[3]?.slice(0, 160)}`);
+	const pane = buildLaunchScript({ r: makeRunning(), def: undefined, params: { task: "x" }, childCwd: "/p", model: undefined, childSessionFile: "/s.jsonl", autoExit: true });
+	assert(!pane.includes("--print"), "pane без --print");
+});
+
+await check("regression: session_shutdown(quit) не падает (closesSurfacesOnShutdown импортирован)", async () => {
+	// Живой прогон 2026-12-28: после разбиения на модули функция использовалась в
+	// index.ts, но была только реэкспортирована — ReferenceError на каждом выходе из pi.
+	const handlers = {};
+	const piStub = {
+		on: (ev, fn) => { handlers[ev] = fn; }, registerTool: () => {}, registerCommand: () => {}, registerFlag: () => {},
+		registerMessageRenderer: () => {}, getFlag: () => false,
+	};
+	ext.default(piStub);
+	assert(typeof handlers.session_shutdown === "function", "хендлер зарегистрирован");
+	handlers.session_shutdown({ reason: "quit" }, { ui: { notify: () => {} } });
+});
+
 await check("kill_agent зарегистрирован (5 инструментов родителя)", () => {
 	const tools = [];
 	const piStub = {
