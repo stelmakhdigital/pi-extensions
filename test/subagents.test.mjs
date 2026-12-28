@@ -1148,6 +1148,21 @@ await check("readExitSidecar: done с summary проходит валидаци�
 	unlinkExitSidecar(f);
 });
 
+await check("fork-fallback: итог не утекает в скопированный родительский диалог (живой баг)", () => {
+	const f = join(tmp4, "fork-leak.jsonl");
+	writeFileSync(f, [
+		JSON.stringify({ type: "session", id: "child", cwd: "/tmp" }),
+		JSON.stringify({ type: "message", message: { role: "assistant", content: [{ type: "text", text: "ФРАЗА РОДИТЕЛЯ" }] } }),
+		JSON.stringify({ type: "message", message: { role: "assistant", content: [{ type: "toolCall", name: "agent_done", arguments: {} }] } }),
+	].join("\n") + "\n");
+	const all = readFileSync(f, "utf8").split("\n");
+	// старая поломка: без forkBase fallback находит текст родителя из seed'а
+	assert(ext.pickSummary({ type: "done", exitCode: 0 }, all) === "ФРАЗА РОДИТЕЛЯ", "без среза утекает родитель (репро)");
+	// как читает completion.ts: forkBase = 1 шапка + N копий; своих текстов нет -> undefined -> noSummary
+	const forkBase = 2;
+	assert(ext.pickSummary({ type: "done", exitCode: 0 }, all.slice(forkBase)) === undefined, "срез по forkBase: своих нет -> noSummary");
+});
+
 await check("headless: sendCommand -> pid-поверхность; isAlive/batchStatus по pid", async () => {
 	const script = join(tmp4, "hl.launch.sh");
 	writeFileSync(script, "#!/bin/bash\ntrue\n");

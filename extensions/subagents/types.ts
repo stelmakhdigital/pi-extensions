@@ -85,6 +85,13 @@ export interface RunningSubagent {
 	autoExit: boolean;
 	interactive: boolean;
 	phase: SubagentPhase;
+	/**
+	 * Index of the child's FIRST OWN line in its session file (fork mode:
+	 * header + copied parent history precede it). Summary/has-text fallbacks
+	 * read only lines at/after this index — copied parent entries are not the
+	 * child's answer. 0 for live/lineage seeds.
+	 */
+	forkBase?: number;
 	lastSnapshot?: ActivitySnapshot;
 	stallPingSent: boolean;
 	/** Timestamp of the last stall notification (for reping). */

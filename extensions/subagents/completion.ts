@@ -74,7 +74,11 @@ export async function finishSubagent(r: RunningSubagent, sidecar: ExitSidecar | 
 	const backend = getBackend(r.backendId ?? "tmux");
 	const status: ResultStatus = sidecar.type === "ping" ? "ping" : sidecar.type === "done" ? "done" : "error";
 
-	const lines = readLinesSafe(r.sessionFile);
+	// fork-дети: fallback-итог (lastAssistantText) только по СОБСТВЕННЫМ строкам —
+	// начало fork-сессии это скопированный родительский диалог, его фразы не должны
+	// становиться отчётом ребёнка (живой прогон: карточка показала служебную фразу
+	// родителя вместо ответа fork-детя, вызвавшего agent_done без summary).
+	const lines = readLinesSafe(r.sessionFile).slice(r.forkBase ?? 0);
 	const summary = pickSummary(sidecar as { summary?: string }, lines);
 	const errorMessage = sidecar.type === "error" ? sidecar.errorMessage : undefined;
 	// Final usage read (from offset 0) — covers the last turn written between

@@ -370,6 +370,11 @@ export async function spawnAgentInternal(params: SpawnParams, pi: ExtensionAPI):
 
 	const branchEntries =
 		mode === "fork" ? ((ctx.sessionManager.getBranch() as unknown as Array<Record<string, unknown>>).filter((e) => e?.type !== "session")) : undefined;
+	// Индекс первой СОБСТВЕННОЙ строки ребёнка в форк-сессии: шапка + скопированный
+	// родительский диалог. Без него fallback-итог (lastAssistantText) на fork-детях
+	// находил текст РОДИТЕЛЯ из скопированной истории (живой прогон: карточка
+	// ребёнка показала мою служебную фразу).
+	const forkBase = branchEntries ? 1 + branchEntries.length : 0;
 
 	const session = createChildSession({
 		mode,
@@ -396,6 +401,7 @@ export async function spawnAgentInternal(params: SpawnParams, pi: ExtensionAPI):
 		autoExit,
 		interactive,
 		phase: "starting",
+		forkBase,
 		stallPingSent: false,
 		worktree,
 		finished: false,
