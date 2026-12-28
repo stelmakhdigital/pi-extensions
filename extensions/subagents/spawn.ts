@@ -241,7 +241,11 @@ export function isDisabledFlag(pi: ExtensionAPI): boolean {
 export async function spawnAgentInternal(params: SpawnParams, pi: ExtensionAPI): Promise<SpawnOutcome> {
 	const ctx = getCtx();
 	if (!ctx) return { ok: false, error: "Subagents are not ready yet (session not started).", code: "error" };
-	const config = getConfig() ?? setConfigNow(loadConfig({ cwd: ctx.cwd, projectTrusted: ctx.isProjectTrusted() }));
+	// Конфиг перечитывается на каждый спавн: watch-тик (единственный прежний
+	// перечиток) крутится только при живых детях — правка subagents.json при
+	// пустом проде не применялась никогда (проверено живьём: surface: headless
+	// без активных детей молча оставался старым auto).
+	const config = setConfigNow(loadConfig({ cwd: ctx.cwd, projectTrusted: ctx.isProjectTrusted() }));
 
 	if (isDisabledFlag(pi)) {
 		return { ok: false, error: "Subagents are disabled (PI_SUBAGENTS_DISABLED=1 or --subagents-disabled).", code: "disabled" };
