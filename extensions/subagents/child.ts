@@ -169,6 +169,13 @@ export default function subagentsChild(pi: ExtensionAPI): void {
 
 	pi.on("agent_end", (_event, ctx) => {
 		state.agentActive = false;
+		// Interrupted turns never fire after_provider_response/tool_execution_end —
+		// clear everything, else the snapshot sticks "busy" forever and the
+		// watchdog calls a waiting child stalled.
+		state.turnActive = false;
+		state.providerActive = false;
+		state.toolActive = false;
+		state.toolName = undefined;
 		const messages = (_event as any).messages ?? [];
 		const stopReason = lastAssistantStopReason(messages);
 		writeSnapshot(true);

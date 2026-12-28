@@ -547,7 +547,9 @@ export default function subagentsExtension(pi: ExtensionAPI): void {
 			}
 			match.stallPingSent = false;
 			getCtx()?.ui.notify(`subagents: ${match.name} interrupted (turn cancelled)`, "info");
-			return { content: [{ type: "text", text: `Interrupted "${match.name}" — its session is still alive and waiting.` }], details: td({ status: "interrupted", id: match.id }) };
+			// sessionFile в ответе: без него resume прерванного ребёнка невозможен
+			// (карточки-результата ещё не было, а путь нужен именно сейчас)
+			return { content: [{ type: "text", text: `Interrupted "${match.name}" — its session is still alive and waiting. Resume with resume_agent (sessionPath: ${match.sessionFile}).` }], details: td({ status: "interrupted", id: match.id, sessionFile: match.sessionFile }) };
 		},
 	});
 
