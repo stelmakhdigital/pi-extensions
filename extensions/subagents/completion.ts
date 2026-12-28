@@ -6,7 +6,7 @@ import { existsSync, readFileSync, unlinkSync } from "node:fs";
 import type { ActivitySnapshot, ExitSidecar, ResultStatus, RunningSubagent, SubagentResultDetails } from "./types.ts";
 import { readJson as readJsonSafe } from "../json-store.ts";
 import { lastAssistantText, readChildUsage } from "./session.ts";
-import { getConfig, getCtx, getPi, ensureBackend, running } from "./state.ts";
+import { getConfig, getCtx, getPi, getBackend, running } from "./state.ts";
 import { dropPaneRecord } from "./orphans.ts";
 import { updateWidget } from "./render.ts";
 
@@ -55,14 +55,25 @@ export function readLinesSafe(file: string): string[] {
 	}
 }
 
-export async function finishSubagent(r: RunningSubagent, sidecar: ExitSidecar | { type: "error"; exitCode: number; errorMessage?: string }, via: "sidecar" | "crash" | "sentinel"): Promise<void> {
+/**
+ * Result text of a completion: an explicit `agent_done({summary})` wins over
+ * the last assistant message (the model sometimes ends with a tool call only
+ * but still knows what it did — the summary argument is the reliable channel).
+ */
+export function pickSummary(sidecar: { summary?: string } | undefined, lines: string[]): string | undefined {
+	const explicit = typeof sidecar?.summary === "string" ? sidecar.summary.trim() : "";
+	return explicit || lastAssistantText(lines);
+}
+
+export async function finishSubagent(r: RunningSubagent, sidecar: ExitSidecar | { type: "error"; exitCode: number; errorMessage?: string }, via: "sidecar" | "crash" | "sentinel" | "killed" | "timeout"): Promise<void> {
 	if (r.finished) return;
 	r.finished = true;
 	const config = getConfig();
+	const backend = getBackend(r.backendId ?? "tmux");
 	const status: ResultStatus = sidecar.type === "ping" ? "ping" : sidecar.type === "done" ? "done" : "error";
 
 	const lines = readLinesSafe(r.sessionFile);
-	const summary = lastAssistantText(lines);
+	const summary = pickSummary(sidecar as { summary?: string }, lines);
 	const errorMessage = sidecar.type === "error" ? sidecar.errorMessage : undefined;
 	// Final usage read (from offset 0) — covers the last turn written between
 	// the last watch tick and the exit sidecar.
@@ -73,11 +84,11 @@ export async function finishSubagent(r: RunningSubagent, sidecar: ExitSidecar | 
 	if (status !== "error" && config?.cleanup.killSurfaceOnExit === false) keepSurface = true;
 	if (!keepSurface) {
 		try {
-			await ensureBackend().close(r.surface);
+			await backend.close(r.surface);
 		} catch {}
 		// close глотает любые ошибки («уже нет»), поэтому след снимаем только по факту
 		// отсутствия панели: упавший kill-pane иначе оставил бы живую панель без следа.
-		if (!(await ensureBackend().isAlive(r.surface))) dropPaneRecord(r);
+		if (r.surface.kind === "pane" && !(await backend.isAlive(r.surface))) dropPaneRecord(r);
 	}
 
 	const details: SubagentResultDetails = {
@@ -94,6 +105,7 @@ export async function finishSubagent(r: RunningSubagent, sidecar: ExitSidecar | 
 		...(usage.cost > 0 ? { costUsd: usage.cost } : {}),
 		...(status === "ping" ? { ping: { message: (sidecar as { message?: string }).message ?? "" } } : {}),
 		...(status === "error" ? { errorMessage: errorMessage ?? `Surface lost via ${via}; no completion sidecar was written.` } : {}),
+		...(r.worktree ? { worktree: r.worktree } : {}),
 	};
 
 	getCtx()?.ui.notify(
@@ -115,8 +127,26 @@ export async function finishSubagent(r: RunningSubagent, sidecar: ExitSidecar | 
 		{ triggerTurn: true, deliverAs: "steer" },
 	);
 
+	if (status !== "ping") pushRecent(details);
+
 	running.delete(r.id);
 	updateWidget();
+}
+
+/**
+ * Реестр последних результатов для `/subagents list`: карточки тонут в
+ * контексте/после смены сессии, список должен быть виден сразу.
+ * globalThis — как с running: переживает /reload.
+ */
+const RECENT_KEY = Symbol.for("pi.subagents.recent");
+export const recent: SubagentResultDetails[] =
+	((globalThis as unknown as Record<symbol, unknown>)[RECENT_KEY] ??= [] as SubagentResultDetails[]);
+
+export const RECENT_CAP = 20;
+
+export function pushRecent(d: SubagentResultDetails): void {
+	recent.push(d);
+	if (recent.length > RECENT_CAP) recent.splice(0, recent.length - RECENT_CAP);
 }
 
 /**

@@ -9,6 +9,8 @@ import { dirname, join } from "node:path";
 import { CONFIG_DIR_NAME } from "@earendil-works/pi-coding-agent";
 import { readJson } from "../json-store.ts";
 
+export type SurfacePolicy = "auto" | "tmux" | "headless";
+
 export interface TmuxConfig {
 	handoff: "ask" | "auto" | "never";
 	sessionName: string;
@@ -17,8 +19,11 @@ export interface TmuxConfig {
 }
 
 export interface SubagentsConfig {
+	/** Surface policy: auto = tmux pane inside tmux, headless process outside;
+	 *  tmux = strict pane; headless = never open a pane. */
+	surface: SurfacePolicy;
 	tmux: TmuxConfig;
-	limits: { maxConcurrent: number };
+	limits: { maxConcurrent: number; maxRuntimeMs: number };
 	watch: { intervalMs: number };
 	watchdog: { snapshotStaleMs: number; stallRepingTicks: number };
 	widget: { enabled: boolean };
@@ -28,8 +33,12 @@ export interface SubagentsConfig {
 }
 
 export const DEFAULT_CONFIG: SubagentsConfig = {
-	tmux: { handoff: "ask", sessionName: "pi", sessionCommand: "pi -c", shellReadyMs: 700 },
-	limits: { maxConcurrent: 6 },
+	surface: "auto",
+	// Handoff used to be "ask": with the headless fallback, subagents work
+	// outside tmux, so migrating the whole session is an opt-in convenience
+	// (visibility), not a prerequisite. PI_SUBAGENTS_HANDOFF=ask restores it.
+	tmux: { handoff: "never", sessionName: "pi", sessionCommand: "pi -c", shellReadyMs: 700 },
+	limits: { maxConcurrent: 6, maxRuntimeMs: 0 },
 	watch: { intervalMs: 1000 },
 	watchdog: { snapshotStaleMs: 30_000, stallRepingTicks: 30 },
 	widget: { enabled: true },
@@ -57,8 +66,13 @@ function deepMerge(base: SubagentsConfig, overlay: Record<string, unknown>): Sub
 	const overlayObj = overlay as Record<string, any>;
 	for (const key of Object.keys(out)) {
 		const section = overlayObj[key];
-		if (section && typeof section === "object" && !Array.isArray(section)) {
+		if (section === undefined || section === null) continue;
+		if (typeof section === "object" && !Array.isArray(section)) {
 			out[key] = { ...(out[key] as object), ...section };
+		} else if (typeof out[key] !== "object") {
+			// Scalars merge too (surface): without this branch a top-level
+			// scalar in a config file was silently dropped.
+			out[key] = section;
 		}
 	}
 	return out as unknown as SubagentsConfig;
@@ -95,12 +109,21 @@ export function loadConfig(opts: LoadConfigOptions): SubagentsConfig {
 	}
 
 	// Env overrides.
+	const surface = env.PI_SUBAGENTS_SURFACE?.toLowerCase();
+	if (surface === "auto" || surface === "tmux" || surface === "headless") {
+		config.surface = surface;
+	}
 	const handoff = env.PI_SUBAGENTS_HANDOFF?.toLowerCase();
 	if (handoff === "ask" || handoff === "auto" || handoff === "never") {
 		config.tmux.handoff = handoff;
 	}
 	if (env.PI_SUBAGENTS_MAX_CONCURRENT) {
 		config.limits.maxConcurrent = toPositiveInt(Number(env.PI_SUBAGENTS_MAX_CONCURRENT), config.limits.maxConcurrent);
+	}
+	if (env.PI_SUBAGENTS_MAX_RUNTIME_MS) {
+		const n = Number(env.PI_SUBAGENTS_MAX_RUNTIME_MS);
+		// 0 is valid (timeout disabled), so parse directly.
+		if (Number.isFinite(n) && n >= 0) config.limits.maxRuntimeMs = Math.floor(n);
 	}
 	if (env.PI_SUBAGENTS_STALL_MS) {
 		config.watchdog.snapshotStaleMs = toPositiveInt(Number(env.PI_SUBAGENTS_STALL_MS), config.watchdog.snapshotStaleMs);
@@ -121,6 +144,13 @@ export function loadConfig(opts: LoadConfigOptions): SubagentsConfig {
 	// трогаем: там 0 осмысленное «выкл».
 	config.tmux.shellReadyMs = toPositiveInt(config.tmux.shellReadyMs, DEFAULT_CONFIG.tmux.shellReadyMs);
 	config.limits.maxConcurrent = toPositiveInt(config.limits.maxConcurrent, DEFAULT_CONFIG.limits.maxConcurrent);
+	// maxRuntimeMs: 0 means "no timeout" — only reject garbage negatives/NaN.
+	if (typeof config.limits.maxRuntimeMs !== "number" || !Number.isFinite(config.limits.maxRuntimeMs) || config.limits.maxRuntimeMs < 0) {
+		config.limits.maxRuntimeMs = DEFAULT_CONFIG.limits.maxRuntimeMs;
+	}
+	if (config.surface !== "auto" && config.surface !== "tmux" && config.surface !== "headless") {
+		config.surface = DEFAULT_CONFIG.surface;
+	}
 	config.watch.intervalMs = toPositiveInt(config.watch.intervalMs, DEFAULT_CONFIG.watch.intervalMs);
 	config.watchdog.snapshotStaleMs = toPositiveInt(config.watchdog.snapshotStaleMs, DEFAULT_CONFIG.watchdog.snapshotStaleMs);
 

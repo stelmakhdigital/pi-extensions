@@ -18,7 +18,7 @@
 | [edit-fresh](extensions/edit-fresh/) | Блок `edit`, если файл не читали или он изменился после read (правка «по памяти»); при промахе `oldText` дописывает в ответ ближайший реальный фрагмент файла или номера вхождений | всегда включено, `--edit-fresh-disabled` (команды нет) |
 | [text-guard](extensions/text-guard/) | Контроль текста модели: без эмодзи, стрелок и слов-маркеров ИИ-стиля; автофикс | `/text-guard` (off/warn/strict, дефолт warn), `/text-guard:fix`, `/text-guard:stats`, `--text-guard-off`, `--text-guard-strict` |
 | [ask-user-question](extensions/ask-user-question/) | Инструмент `ask_user_question`: один вопрос с вариантами и ожидание ответа | всегда включено |
-| [subagents](extensions/subagents/) | Асинхронные подагенты в tmux со стиром результата, resume и interrupt | `/spawn`, `/subagents`, `/iterate`, `/plan`, `--subagents-disabled` (нужен tmux) |
+| [subagents](extensions/subagents/) | Асинхронные подагенты: панель tmux или headless-процесс, стир результата, resume/interrupt/kill, worktree на спавн | `/spawn`, `/subagents`, `/iterate`, `/plan`, `--subagents-disabled` (tmux опционален: `surface: auto`) |
 | [sandbox](extensions/sandbox/) | Пер-командная изоляция bash (bwrap / sandbox-exec), fail-closed | `/sandbox status\|on <dev\|untrusted\|vm\|off>\|test\|forget`, `--sandbox-level`, файл `.sandbox` в проекте |
 | [gen-speed](extensions/gen-speed/) | Бейдж скорости генерации и TTFT | всегда включено |
 | [toolcall-heal](extensions/toolcall-heal/) | Автоповтор вызова инструмента, испорченного tool-call парсером сервера модели (vLLM) | всегда включено |

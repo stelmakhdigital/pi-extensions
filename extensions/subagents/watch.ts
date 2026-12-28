@@ -35,6 +35,24 @@ export function nextStallAction(
 }
 
 /**
+ * maxRuntimeMs escalation policy: none → escape (once) → kill (after grace).
+ * The caller performs the actions; this decides only.
+ */
+export function nextTimeoutAction(
+	r: { startTime: number; timeoutEscalatedTs?: number },
+	now: number,
+	maxRuntimeMs: number,
+	killGraceMs: number,
+): "none" | "escape" | "kill" {
+	if (maxRuntimeMs <= 0) return "none";
+	if (r.timeoutEscalatedTs) return now - r.timeoutEscalatedTs >= killGraceMs ? "kill" : "none";
+	return now - r.startTime >= maxRuntimeMs ? "escape" : "none";
+}
+
+/** Grace between the timeout Escape and the hard kill. */
+export const TIMEOUT_KILL_GRACE_MS = 15_000;
+
+/**
  * Sentinel crash-fallback gate: fire when the snapshot is stale for >2×staleMs, or when
  * the child never wrote an activity snapshot (died before the first one, e.g. `pi`
  * crashed at startup) — the latter only after the startTime gate (staleMs) so we don't

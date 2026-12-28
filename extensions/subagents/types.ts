@@ -2,12 +2,14 @@
  * Shared types for the subagents extension (parent, child, tmux backend).
  */
 
-/** A controllable terminal surface in the multiplexer (tmux pane). */
+/** A controllable terminal surface: a tmux pane or a headless child process. */
 export interface SurfaceRef {
-	kind: "pane";
-	/** tmux pane id (%N). */
+	kind: "pane" | "process";
+	/** tmux pane id (%N) for panes; the child pid (decimal string) for processes. */
 	target: string;
 }
+
+export type BackendId = "tmux" | "headless";
 
 export interface MuxProbe {
 	ok: boolean;
@@ -15,11 +17,12 @@ export interface MuxProbe {
 }
 
 /**
- * Backend contract. v1 ships a single tmux implementation; future multiplexers
- * plug in here and are selected through configuration.
+ * Backend contract. tmux (visible pane) and headless (detached child process)
+ * are selected per spawn through the `surface` config policy; tmux-only steps
+ * (shell-ready wait, pane trail) are keyed off `kind` in the launch path.
  */
 export interface MuxBackend {
-	id: string;
+	id: BackendId;
 	probe(): Promise<MuxProbe>;
 	createSurface(opts: { name: string }): Promise<SurfaceRef>;
 	/** Type a pre-built launch script path into the surface and press Enter. */
@@ -63,7 +66,7 @@ export interface ActivitySnapshot {
 
 /** Exit sidecar written by the child next to its session file. */
 export type ExitSidecar =
-	| { type: "done"; exitCode: number }
+	| { type: "done"; exitCode: number; summary?: string }
 	| { type: "ping"; exitCode: number; message: string }
 	| { type: "error"; exitCode: number; errorMessage?: string };
 
@@ -73,6 +76,8 @@ export interface RunningSubagent {
 	agent?: string;
 	task: string;
 	surface: SurfaceRef;
+	/** Which backend owns this surface (a parent may mix panes and headless children). */
+	backendId: BackendId;
 	sessionFile: string;
 	activityFile: string;
 	launchScript: string;
@@ -84,6 +89,10 @@ export interface RunningSubagent {
 	stallPingSent: boolean;
 	/** Timestamp of the last stall notification (for reping). */
 	lastStallPingTs?: number;
+	/** Timestamp of the maxRuntimeMs escape escalation (kill happens after the grace). */
+	timeoutEscalatedTs?: number;
+	/** Git worktree the child was launched in (worktree: true spawns). */
+	worktree?: { path: string; branch: string };
 	finished: boolean;
 	/** Cumulative child token usage, read incrementally from the session jsonl. */
 	usage?: { input: number; output: number; cacheRead: number; total: number; cost: number; offset: number };
@@ -107,6 +116,7 @@ export interface SubagentResultDetails {
 	costUsd?: number;
 	ping?: { message: string };
 	errorMessage?: string;
+	worktree?: { path: string; branch: string };
 }
 
 /** Frontmatter subset supported for `.pi/agents/*.md` definitions. */

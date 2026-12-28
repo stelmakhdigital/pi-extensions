@@ -1,18 +1,20 @@
 /**
- * Subagents — asynchronous sub-agent management for pi (tmux-based).
+ * Subagents — asynchronous sub-agent management for pi.
+ * Surfaces: tmux pane (inside tmux) or detached headless process (outside);
+ * policy: `surface: auto|tmux|headless` (state.ensureBackend + spawn.selectBackend).
  *
  * Parent side (this file + sibling modules):
- * - tools: spawn_agent, agents_list, interrupt_agent, resume_agent
+ * - tools: spawn_agent, agents_list, interrupt_agent, kill_agent, resume_agent
  * - command: /spawn [agent] <task...>
  * - live widget with per-agent status (starting/active/waiting/stalled)
- * - watchdog driven by child-written activity snapshots
+ * - watchdog driven by child-written activity snapshots (+ maxRuntimeMs escalation)
  * - completion via `.exit` sidecar (fast path) / surface loss (crash path)
  * - results steered back as a styled custom message
- * - tmux handoff at startup when pi runs outside tmux (config: ask/auto/never)
+ * - optional tmux handoff at startup (opt-in: config tmux.handoff ask/auto)
  *
  * Module split (без изменения поведения, только раскладка):
  * - prompts.ts — константы промптов; util.ts — чистые хелперы/форматтеры
- * - state.ts — общее состояние (running/ctx/config/backend); watch.ts — чистые
+ * - state.ts — общее состояние (running/recent/ctx/config/backends/pi); watch.ts — чистые
  *   политики watchdog; orphans.ts — след панели и уборщик сирот; completion.ts —
  *   сайдкары и finishSubagent; spawn.ts — launch-скрипт и spawnAgentInternal;
  *   handoff.ts — переезд в tmux; render.ts — виджет и отчёт doctor.
@@ -31,12 +33,12 @@ import type { RunningSubagent, SubagentResultDetails } from "./types.ts";
 import { globalConfigPath, isDisabled, loadConfig, projectConfigPath, type SubagentsConfig } from "./config.ts";
 import { discoverAgents, resolveAgent } from "./agents.ts";
 import { EMPTY_CHILD_USAGE, lastAssistantText, readChildUsage } from "./session.ts";
-import { artifactDir, ensureBackend, getConfig, getCtx, getPi, running, setConfig, setCtx, setPi } from "./state.ts";
+import { artifactDir, ensureBackend, getBackend, getConfig, getCtx, getPi, running, setConfig, setCtx, setPi } from "./state.ts";
 import { EXIT_SENTINEL_RE, ITERATE_PROMPT, PHASE_FALLBACK_PROMPTS } from "./prompts.ts";
-import { classifyPhase, nextStallAction, shouldCheckSentinel } from "./watch.ts";
+import { classifyPhase, nextStallAction, nextTimeoutAction, shouldCheckSentinel, TIMEOUT_KILL_GRACE_MS } from "./watch.ts";
 import { dropPaneRecord, sweepOrphanPanes } from "./orphans.ts";
-import { finishSubagent, readLinesSafe, readSnapshot, readExitSidecar, unlinkExitSidecar, RESULT_CUSTOM_TYPE } from "./completion.ts";
-import { invalidateWidget, renderDoctorReport, updateWidget, type DoctorCheck } from "./render.ts";
+import { finishSubagent, readLinesSafe, readSnapshot, readExitSidecar, unlinkExitSidecar, recent, RESULT_CUSTOM_TYPE } from "./completion.ts";
+import { invalidateWidget, renderDoctorReport, renderStatusReport, updateWidget, type DoctorCheck } from "./render.ts";
 import { HANDOFF_GUARD_ENV, maybeHandoff } from "./handoff.ts";
 import { isDisabledFlag, setSpawnHooks, spawnAgentInternal, type SpawnParams } from "./spawn.ts";
 import { execFileAsync, formatElapsedMs, formatTokens } from "./util.ts";
@@ -91,16 +93,26 @@ async function watchTick(): Promise<void> {
 	}
 
 	const now = Date.now();
-	let statuses: Map<string, boolean> | null = null;
-	try {
-		statuses = await ensureBackend().batchStatus(live.map((r) => r.surface));
-	} catch {
-		// tmux не ответил: в этом тике решений о смерти не принимаем —
-		// один неудачный exec не должен хоронить живые панели.
-		statuses = null;
+	// Статус снимается батчем на каждый бэкенд: у родителя могут жить и панели,
+	// и headless-дети (surface: auto + interactive, микс strict-политик).
+	// Сбой бэкенда — перфор-бэкенд: tmux молчит, headless-дети наблюдаются дальше.
+	const statuses = new Map<string, boolean>();
+	const statusFailed = new Set<string>();
+	for (const backendId of new Set(live.filter((r) => r.surface.target).map((r) => r.backendId ?? "tmux"))) {
+		const surfaces = live.filter((r) => r.surface.target && (r.backendId ?? "tmux") === backendId).map((r) => r.surface);
+		if (surfaces.length === 0) continue;
+		try {
+			const batch = await getBackend(backendId).batchStatus(surfaces);
+			for (const [target, alive] of batch) statuses.set(`${backendId}:${target}`, alive);
+		} catch {
+			statusFailed.add(backendId);
+		}
 	}
 
 	for (const r of live) {
+		// target пуст до sendCommand (spawn ещё идёт): откат launchChild сам снимет запись.
+		if (!r.surface.target) continue;
+		const backend = getBackend(r.backendId ?? "tmux");
 		const snap = readSnapshot(r.activityFile, r.id);
 		if (snap) r.lastSnapshot = snap;
 
@@ -132,15 +144,16 @@ async function watchTick(): Promise<void> {
 			continue;
 		}
 
-		if (statuses) {
-			let alive = statuses.get(r.surface.target) ?? false;
-			if (!alive) {
+		if (!statusFailed.has(r.backendId ?? "tmux")) {
+			let alive = statuses.get(`${r.backendId ?? "tmux"}:${r.surface.target}`) ?? false;
+			if (!alive && r.backendId !== "headless") {
 				// Негатив батча перепроверяем отдельным снимком: решение «ребёнок
 				// разбился» стоит живой панели с оплаченной работой, а isAlive
 				// глотает сбои, поэтому берём тот же batchStatus — он бросает при
 				// недоступном tmux, и тогда считаем живым до следующего тика.
+				// headless не нужен: pid-проверка не «глотает» сбои пачкой, false здесь точен.
 				try {
-					const recheck = await ensureBackend().batchStatus([r.surface]);
+					const recheck = await backend.batchStatus([r.surface]);
 					alive = recheck.get(r.surface.target) ?? false;
 				} catch {
 					alive = true;
@@ -157,6 +170,25 @@ async function watchTick(): Promise<void> {
 		}
 
 		r.phase = classifyPhase(r, now, config.watchdog.snapshotStaleMs);
+
+		// maxRuntimeMs: эскалация Escape → grace → kill → error-карточка.
+		const timeoutAction = nextTimeoutAction(r, now, config.limits.maxRuntimeMs, TIMEOUT_KILL_GRACE_MS);
+		if (timeoutAction === "escape") {
+			r.timeoutEscalatedTs = now;
+			getCtx()?.ui.notify(`subagents: ${r.name} exceeded maxRuntimeMs (${Math.round(config.limits.maxRuntimeMs / 1000)}s) — sending Escape, kill in ${TIMEOUT_KILL_GRACE_MS / 1000}s`, "warning");
+			try {
+				await backend.sendEscape(r.surface);
+			} catch {}
+		} else if (timeoutAction === "kill") {
+			try {
+				await backend.close(r.surface);
+			} catch {}
+			finishSubagent(r, { type: "error", exitCode: 124, errorMessage: `Killed: exceeded maxRuntimeMs (${Math.round(config.limits.maxRuntimeMs / 1000)}s) and ignored the timeout Escape.` }, "timeout")
+				.catch(() => {
+					r.finished = false;
+				});
+			continue;
+		}
 
 		if (r.phase === "stalled" && !r.interactive) {
 			const stallAction = nextStallAction(r, now, config);
@@ -186,7 +218,8 @@ async function watchTick(): Promise<void> {
 		if (shouldCheckSentinel(r, now, config) && tickCount % 5 === 0) {
 			// The pane's visible area is taller than the sentinel's offset from the bottom
 			// (prompt block + empty lines below it), so capture the whole visible area.
-			const tail = await ensureBackend().captureTail(r.surface, 100);
+			// Headless: captureTail читает log-файл — сентинел в нём тот же.
+			const tail = await backend.captureTail(r.surface, 100);
 			const match = tail.match(EXIT_SENTINEL_RE);
 			if (match) {
 				const code = Number(match[1]);
@@ -256,11 +289,12 @@ export async function collectDoctor(opts: { cwd?: string } = {}): Promise<Doctor
 	checks.push({ name: "tmux binary", ok: tmuxV.ok, detail: tmuxV.ok ? tmuxV.stdout : tmuxV.error });
 
 	const inTmux = !!env.TMUX;
+	const surface = getConfig()?.surface ?? "auto";
 	checks.push({
 		name: "pi inside tmux",
-		ok: inTmux,
+		ok: inTmux || surface !== "tmux",
 		warn: !inTmux,
-		detail: inTmux ? `pane ${env.TMUX_PANE ?? "?"}` : "not in tmux — spawn will fail until handoff",
+		detail: inTmux ? `pane ${env.TMUX_PANE ?? "?"}` : surface === "tmux" ? "not in tmux and surface: tmux is strict — spawn will fail (set surface: auto)" : "not in tmux — headless surfaces will be used (surface: auto)",
 	});
 	if (inTmux) {
 		const list = await execFileAsync("tmux", ["list-panes", "-s", "-F", "#{pane_id}"]);
@@ -292,7 +326,7 @@ export async function collectDoctor(opts: { cwd?: string } = {}): Promise<Doctor
 		name: "config",
 		ok: !!config,
 		detail: config
-			? `${sources.length ? sources.join(" + ") : "defaults"} · maxConcurrent=${config.limits.maxConcurrent} · handoff=${config.tmux.handoff} · child.extensions=${config.child.extensions} · shellReadyMs=${config.tmux.shellReadyMs}`
+			? `${sources.length ? sources.join(" + ") : "defaults"} · surface=${config.surface} · maxConcurrent=${config.limits.maxConcurrent} · maxRuntimeMs=${config.limits.maxRuntimeMs} · handoff=${config.tmux.handoff} · child.extensions=${config.child.extensions} · shellReadyMs=${config.tmux.shellReadyMs}`
 			: "not loaded yet",
 	});
 
@@ -360,7 +394,7 @@ export default function subagentsExtension(pi: ExtensionAPI): void {
 			for (const r of [...running.values()]) {
 				if (r.finished) continue;
 				// обработчик не async (пи ждёт его синхронно) — проверка «панели нет» в then-цепочке
-				const b = ensureBackend();
+				const b = getBackend(r.backendId ?? "tmux");
 				b.close(r.surface)
 					.then(() => b.isAlive(r.surface))
 					.then((alive) => { if (!alive) dropPaneRecord(r); })
@@ -396,7 +430,7 @@ export default function subagentsExtension(pi: ExtensionAPI): void {
 		name: "spawn_agent",
 		label: "spawn_agent",
 		description:
-			"Spawn a sub-agent in a dedicated tmux pane. This is a fire-and-forget async tool: the call returns immediately with only an acknowledgement. When the sub-agent finishes, its result is AUTOMATICALLY delivered as a steer message that wakes you up and starts a new turn — you do not need to do anything to receive it. DO NOT write polling loops, sleep/wait commands, tail/watch scripts, or repeatedly read session/log files to detect completion. DO NOT fabricate, assume, or summarize results after calling this tool. After spawning, either end your turn immediately or work on other independent tasks (including spawning more sub-agents in parallel).",
+			"Spawn a sub-agent in its own tmux pane or headless process (surface policy decides; inside tmux you get a pane). This is a fire-and-forget async tool: the call returns immediately with only an acknowledgement. When the sub-agent finishes, its result is AUTOMATICALLY delivered as a steer message that wakes you up and starts a new turn — you do not need to do anything to receive it. DO NOT write polling loops, sleep/wait commands, tail/watch scripts, or repeatedly read session/log files to detect completion. DO NOT fabricate, assume, or summarize results after calling this tool. After spawning, either end your turn immediately or work on other independent tasks (including spawning more sub-agents in parallel).",
 		promptSnippet:
 			"Use spawn_agent for parallelizable sub-tasks (scouting, implementation, review). Spawn multiple at once for parallel work; results arrive automatically as steer messages.",
 		promptGuidelines: [
@@ -417,7 +451,8 @@ export default function subagentsExtension(pi: ExtensionAPI): void {
 			systemPrompt: Type.Optional(Type.String({ description: "Append to the sub-agent system prompt (or set on an agent definition instead)." })),
 			skills: Type.Optional(Type.String({ description: "Comma-separated skill names to load in the sub-agent." })),
 			tools: Type.Optional(Type.String({ description: "Comma-separated native tool allowlist for the sub-agent." })),
-			cwd: Type.Optional(Type.String({ description: "Working directory for the sub-agent (absolute or relative to the project)." })),
+						cwd: Type.Optional(Type.String({ description: "Working directory for the sub-agent (absolute or relative to the project)." })),
+			worktree: Type.Optional(Type.Boolean({ description: "Run the child in its own git worktree on a fresh branch (subagent/<name>-<id>) instead of the shared working tree. Result card reports the worktree path and branch; review and merge it yourself." })),
 		}),
 
 		async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
@@ -435,10 +470,10 @@ export default function subagentsExtension(pi: ExtensionAPI): void {
 				content: [
 					{
 						type: "text",
-						text: `Sub-agent "${outcome.name}" started (id ${outcome.id}, pane ${outcome.surface}). It runs in its own tmux pane/window. When it finishes, its result is delivered automatically as a steer message — do not poll.`,
+						text: `Sub-agent "${outcome.name}" started (id ${outcome.id}, ${outcome.worktree ? `worktree ${outcome.worktree.path} on ${outcome.worktree.branch}, ` : ""}surface ${outcome.surface}). When it finishes, its result is delivered automatically as a steer message — do not poll.`,
 					},
 				],
-				details: td({ status: "started", id: outcome.id, name: outcome.name, sessionFile: outcome.sessionFile, surface: outcome.surface }),
+				details: td({ status: "started", id: outcome.id, name: outcome.name, sessionFile: outcome.sessionFile, surface: outcome.surface, ...(outcome.worktree ? { worktree: outcome.worktree } : {}) }),
 			};
 		},
 
@@ -490,7 +525,7 @@ export default function subagentsExtension(pi: ExtensionAPI): void {
 		name: "interrupt_agent",
 		label: "interrupt_agent",
 		description:
-			"Send Escape to the active turn of a running sub-agent, cancelling the in-progress model turn. The sub-agent session stays alive (pane, session file, watch loop) and returns to waiting; use resume_agent to continue it.",
+			"Send Escape (pane) / SIGINT (headless) to the active turn of a running sub-agent, cancelling the in-progress model turn. The sub-agent session stays alive (surface, session file, watch loop) and returns to waiting; use resume_agent to continue it.",
 		parameters: Type.Object({
 			id: Type.Optional(Type.String({ description: "Exact running sub-agent id (from the spawn_agent result)." })),
 			name: Type.Optional(Type.String({ description: "Exact running sub-agent display name." })),
@@ -506,7 +541,7 @@ export default function subagentsExtension(pi: ExtensionAPI): void {
 				return { content: [{ type: "text", text: `No running sub-agent matched. Running: ${names}` }], details: td({ error: "not-found" }) };
 			}
 			try {
-				await ensureBackend().sendEscape(match.surface);
+				await getBackend(match.backendId ?? "tmux").sendEscape(match.surface);
 			} catch (err) {
 				return { content: [{ type: "text", text: `Interrupt failed: ${(err as Error).message}` }], details: td({ error: (err as Error).message }) };
 			}
@@ -520,7 +555,7 @@ export default function subagentsExtension(pi: ExtensionAPI): void {
 		name: "resume_agent",
 		label: "resume_agent",
 		description:
-			"Resume a previous sub-agent session in a new tmux pane (async). Use when a sub-agent pinged you for help (answer with `message`), or to continue a finished/aborted session from its session file.",
+			"Resume a previous sub-agent session in a new surface (async). Use when a sub-agent pinged you for help (answer with `message`), or to continue a finished/aborted session from its session file.",
 		parameters: Type.Object({
 			sessionPath: Type.String({ description: "Path to the sub-agent session .jsonl file (given in the sub-agent result)." }),
 			name: Type.Optional(Type.String({ description: "Display name for the resumed pane." })),
@@ -541,7 +576,7 @@ export default function subagentsExtension(pi: ExtensionAPI): void {
 				return { content: [{ type: "text", text: outcome.error }], details: td({ error: outcome.code ?? "error" }) };
 			}
 			return {
-				content: [{ type: "text", text: `Resumed sub-agent "${outcome.name}" (id ${outcome.id}, pane ${outcome.surface}). Result arrives automatically as a steer message.` }],
+				content: [{ type: "text", text: `Resumed sub-agent "${outcome.name}" (id ${outcome.id}, surface ${outcome.surface}). Result arrives automatically as a steer message.` }],
 				details: td({ status: "resumed", id: outcome.id, sessionFile: outcome.sessionFile }),
 			};
 		},
@@ -583,23 +618,58 @@ export default function subagentsExtension(pi: ExtensionAPI): void {
 			}
 			const outcome = await spawnAgentInternal({ task, agent, name: agent ? `Spawn: ${agent}` : undefined }, pi);
 			if (outcome.ok) {
-				ctx.ui.notify(`subagents: spawned "${outcome.name}" (pane ${outcome.surface})`, "info");
+				ctx.ui.notify(`subagents: spawned "${outcome.name}" (surface ${outcome.surface})`, "info");
 			} else {
 				ctx.ui.notify(`subagents: ${outcome.error}`, "error");
 			}
 		},
 	});
 
+	pi.registerTool({
+		name: "kill_agent",
+		label: "kill_agent",
+		description:
+			"Hard-kill a running sub-agent (SIGTERM to its pane/process), cancelling it without waiting for the turn to end. Unlike interrupt_agent the session is closed and an error result is delivered. Its git worktree (worktree: true spawns) is left on disk — remove it yourself if the work is worthless.",
+		parameters: Type.Object({
+			id: Type.Optional(Type.String({ description: "Exact running sub-agent id (from the spawn_agent result)." })),
+			name: Type.Optional(Type.String({ description: "Exact running sub-agent display name." })),
+		}),
+		async execute(_toolCallId, params) {
+			const { id, name } = params as { id?: string; name?: string };
+			if (!id && !name) {
+				return { content: [{ type: "text", text: "Provide id or name." }], details: td({ error: "missing-target" }) };
+			}
+			const match = [...running.values()].find((r) => !r.finished && (id ? r.id === id : r.name.toLowerCase() === (name ?? "").toLowerCase()));
+			if (!match) {
+				const names = [...running.values()].filter((r) => !r.finished).map((r) => `${r.name} (${r.id})`).join(", ") || "(none)";
+				return { content: [{ type: "text", text: `No running sub-agent matched. Running: ${names}` }], details: td({ error: "not-found" }) };
+			}
+			try {
+				await getBackend(match.backendId ?? "tmux").close(match.surface);
+			} catch {}
+			await finishSubagent(match, { type: "error", exitCode: 137, errorMessage: `Killed via kill_agent${match.worktree ? ` (worktree ${match.worktree.path} on ${match.worktree.branch} kept)` : ""}.` }, "killed");
+			return { content: [{ type: "text", text: `Killed "${match.name}" (surface ${match.surface.target}).` }], details: td({ status: "killed", id: match.id }) };
+		},
+	});
+
 	pi.registerCommand("subagents", {
-		description: "Subagents utilities: /subagents doctor (environment self-check)",
+		description: "Subagents utilities: /subagents doctor | /subagents list",
 		async handler(args, ctx) {
 			const cmd = (args ?? "").trim().split(/\s+/)[0];
 			if (!cmd || cmd === "help") {
-				ctx.ui.notify("subagents: usage: /subagents doctor", "info");
+				ctx.ui.notify("subagents: usage: /subagents doctor | /subagents list", "info");
+				return;
+			}
+			if (cmd === "list") {
+				getPi()?.sendMessage({
+					customType: REPORT_CUSTOM_TYPE,
+					content: renderStatusReport([...running.values()], recent),
+					display: true,
+				});
 				return;
 			}
 			if (cmd !== "doctor") {
-				ctx.ui.notify(`subagents: unknown sub-command "${cmd}" (available: doctor)`, "error");
+				ctx.ui.notify(`subagents: unknown sub-command "${cmd}" (available: doctor, list)`, "error");
 				return;
 			}
 			const checks = await collectDoctor();
@@ -634,7 +704,7 @@ export default function subagentsExtension(pi: ExtensionAPI): void {
 			}
 			const outcome = await spawnAgentInternal({ task, agent, fork: true, name: "iterate", systemPrompt: ITERATE_PROMPT }, pi);
 			if (outcome.ok) {
-				ctx.ui.notify(`subagents: iterate spawned "${outcome.name}" (pane ${outcome.surface}) — it sees the full conversation`, "info");
+				ctx.ui.notify(`subagents: iterate spawned "${outcome.name}" (surface ${outcome.surface}) — it sees the full conversation`, "info");
 			} else {
 				ctx.ui.notify(`subagents: ${outcome.error}`, "error");
 			}
@@ -673,7 +743,7 @@ export default function subagentsExtension(pi: ExtensionAPI): void {
 			const instruction = [
 				"Subagents /plan — phased workflow started. Results of each phase arrive automatically as steer messages; do not poll.",
 				`Task: ${task}`,
-				`Phase 1/4 (planner) is running (pane ${outcome.surface}).`,
+				`Phase 1/4 (planner) is running (surface ${outcome.surface}).`,
 				`When the planner result arrives, start phase 2/4 with spawn_agent:`,
 				`  name: "plan: worker"${p2.agent ? `\n  agent: "${p2.agent}"` : ""}`,
 				`  task: "Implement the plan below for the task: «${task}».\n\nPlan:\n<paste the planner's full summary verbatim here>"`,
@@ -694,7 +764,7 @@ export default function subagentsExtension(pi: ExtensionAPI): void {
 				},
 				{ triggerTurn: true, deliverAs: "steer" },
 			);
-			ctx.ui.notify(`subagents: /plan started — planner running (pane ${outcome.surface})`, "info");
+			ctx.ui.notify(`subagents: /plan started — planner running (surface ${outcome.surface})`, "info");
 		},
 	});
 
@@ -730,6 +800,9 @@ export default function subagentsExtension(pi: ExtensionAPI): void {
 			const cost = typeof d.costUsd === "number" && d.costUsd > 0 ? ` · $${d.costUsd < 0.01 ? d.costUsd.toFixed(4) : d.costUsd.toFixed(2)}` : "";
 			lines.push(theme.fg("dim", `Tokens:   ↑${formatTokens(d.tokens.input)} ↓${formatTokens(d.tokens.output)} (total ${formatTokens(d.tokens.total)})${cost}`));
 		}
+		if (d.worktree) {
+			lines.push(theme.fg("dim", `Worktree: ${d.worktree.path} (branch ${d.worktree.branch}; git -C ${d.worktree.path} diff)`));
+		}
 		lines.push(theme.fg("dim", `Session:  ${d.sessionFile}`));
 		lines.push(theme.fg("dim", `Resume:   pi --resume ${d.sessionFile}`));
 		return new Text(lines.join("\n"), 0, 0);
@@ -748,12 +821,15 @@ export {
 	buildLaunchScript,
 	isDisabledFlag,
 	resumePlan,
+	selectBackend,
+	planWorktree,
+	createWorktree,
 	spawnAgentInternal,
 	waitForShellReady,
 	type SpawnOutcome,
 	type SpawnParams,
 } from "./spawn.ts";
-export { classifyPhase, nextStallAction, shouldCheckSentinel } from "./watch.ts";
+export { classifyPhase, nextStallAction, nextTimeoutAction, shouldCheckSentinel, TIMEOUT_KILL_GRACE_MS } from "./watch.ts";
 export {
 	dropPaneRecord,
 	isShellCmd,
@@ -771,8 +847,12 @@ export {
 	findStaleResumedEntry,
 	readExitSidecar,
 	resultText,
+	pickSummary,
+	pushRecent,
+	recent,
+	RECENT_CAP,
 	unlinkExitSidecar,
 } from "./completion.ts";
-export { renderDoctorReport, widgetLines, type DoctorCheck } from "./render.ts";
+export { renderDoctorReport, renderStatusReport, widgetLines, type DoctorCheck } from "./render.ts";
 export { closesSurfacesOnShutdown, runTmuxHandoff } from "./handoff.ts";
 export { EXIT_SENTINEL_RE } from "./prompts.ts";

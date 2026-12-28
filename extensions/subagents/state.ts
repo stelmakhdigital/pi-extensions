@@ -6,13 +6,14 @@
  */
 import { join } from "node:path";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
-import type { MuxBackend, RunningSubagent } from "./types.ts";
+import type { BackendId, MuxBackend, RunningSubagent } from "./types.ts";
 import { createTmuxBackend } from "./tmux-backend.ts";
+import { createHeadlessBackend } from "./headless-backend.ts";
 import type { SubagentsConfig } from "./config.ts";
 
 let latestCtx: ExtensionContext | undefined;
 let configRef: SubagentsConfig | undefined;
-let backend: MuxBackend | undefined;
+const backends = new Map<BackendId, MuxBackend>();
 let piRef: ExtensionAPI | undefined;
 
 export function getCtx(): ExtensionContext | undefined {
@@ -36,9 +37,24 @@ export function setPi(pi: ExtensionAPI): void {
 	piRef = pi;
 }
 
+export function getBackend(id: BackendId): MuxBackend {
+	let b = backends.get(id);
+	if (!b) {
+		b = id === "tmux" ? createTmuxBackend() : createHeadlessBackend();
+		backends.set(id, b);
+	}
+	return b;
+}
+
+/**
+ * Default backend for the current config/env: `surface` policy decides —
+ * auto = tmux when pi runs inside tmux, headless otherwise.
+ */
 export function ensureBackend(): MuxBackend {
-	backend ??= createTmuxBackend();
-	return backend;
+	const surface = configRef?.tmux.surface ?? "auto";
+	if (surface === "headless") return getBackend("headless");
+	if (surface === "tmux") return getBackend("tmux");
+	return getBackend(process.env.TMUX ? "tmux" : "headless");
 }
 
 /**

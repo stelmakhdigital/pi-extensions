@@ -1,18 +1,20 @@
 # subagents
 
-Асинхронное управление подагентами: спавн в панели tmux, live-статус в виджете,
-автоматический возврат результата в основную сессию (steer-сообщение), resume и interrupt.
+Асинхронное управление подагентами: спавн в панель tmux или headless-процесс,
+live-статус в виджете, автоматический возврат результата в основную сессию
+(steer-сообщение), resume, interrupt и kill.
 
 Расширение полностью неблокирующее: `spawn_agent` возвращает управление сразу,
-подагент работает в собственной панели tmux, а результат приходит в основную
-сессию самостоятельно (новым ходом) — опрашивать статус не нужно.
+подагент работает автономно, а результат приходит в основную сессию
+самостоятельно (новым ходом) — опрашивать статус не нужно.
 
 ## Требования
 
-- tmux 3.x, pi запущен **внутри** tmux: `tmux new -A -s pi 'pi'`
-  (рекомендуется `set -g extended-keys on` + `set -g extended-keys-format csi-u` в tmux.conf).
-- Если pi запущен вне tmux — при старте расширение предложит перезапустить pi
-  внутри tmux с продолжением сессии (handoff, см. ниже).
+- tmux 3.x — **опционален**: внутри tmux дети получают видимую панель (можно
+  смотреть и перехватывать), вне tmux — headless-процесс с логом (`surface: auto`).
+- Внутри tmux рекомендуется `set -g extended-keys on` + `set -g extended-keys-format csi-u`.
+- Переезд в tmux (`tmux.handoff: ask|auto`) — opt-in: раньше это было
+  требованием, теперь удобство наблюдаемости.
 
 ## Установка
 
@@ -35,20 +37,29 @@
 
 | Инструмент | Назначение |
 |---|---|
-| `spawn_agent` | Спавн подагента в панели tmux (async, мгновенный возврат) |
+| `spawn_agent` | Спавн подагента (async, мгновенный возврат): панель tmux или headless-процесс |
 | `agents_list` | Определения агентов (`.pi/agents/*.md` + `~/.pi/agent/agents/*.md` + bundled) |
-| `interrupt_agent` | Отмена текущего хода (Escape в панель); сессия остаётся живой |
+| `interrupt_agent` | Отмена текущего хода (Escape / SIGINT); сессия остаётся живой |
+| `kill_agent` | Жёсткая остановка (закрытие панели / SIGTERM); результат — error-карточка |
 | `resume_agent` | Продолжить сессию подагента (по файлу .jsonl), опционально с сообщением |
 
 Параметры `spawn_agent`: `task` (обяз.), `name`, `agent` (definition), `fork`
 (полный контекст диалога), `interactive`, `model`, `thinking`, `systemPrompt`,
-`skills` (через запятую), `tools` (allowlist), `cwd`.
+`skills` (через запятую), `tools` (allowlist), `cwd`, `worktree`.
+
+`worktree: true` — ребёнок работает не в общем дереве, а в отдельном
+`git worktree add -b subagent/<имя>-<id>` (каталог `<repo>.worktrees/` рядом с
+репозиторием). Параллельные имплементоры не конфликтуют правками; путь и ветка
+в карточке результата — review и merge на стороне человека
+(`git -C <worktree> diff`). Worktree после завершения НЕ удаляется.
 
 Параллельный спавн — обычный вызов несколько `spawn_agent`; все панели работают
 конкурентно, результаты приносят независимо.
 
-В дочерней сессии доступны свои инструменты `agent_done` (явное завершение) и
-`agent_ping` (вопрос родителю; родитель отвечает через `resume_agent`).
+В дочерней сессии доступны свои инструменты `agent_done` (явное завершение;
+опциональный аргумент `summary` — итоговый отчёт, доезжающий родителю дословно
+и важнее последнего сообщения) и `agent_ping` (вопрос родителю; родитель
+отвечает через `resume_agent`).
 По умолчанию рекурсивный спавн исключён (родительские инструменты в детях не
 регистрируются); опционально — `spawning: true` в определении агента: такому
 агенту родительские инструменты доступны, и он может спавнить собственных
@@ -60,7 +71,8 @@
 /spawn [agent] <task...>       # ручной спавн (без аргументов — интерактивный выбор)
 /iterate [agent] <task...>     # спавн с FORK текущей сессии (ребёнок видит весь контекст)
 /plan <task...>                # фазовый workflow: planner → worker → reviewer → test
-/subagents doctor              # self-check окружения (tmux, конфиг, агенты, сессия)
+/subagents doctor              # self-check окружения (tmux, surface, конфиг, агенты)
+/subagents list                # живые агенты + последние завершённые (resume-пути, worktree)
 ```
 
 `/plan` стартует фазу 1 (planner) сразу, а оставшиеся фазы выполняет сама модель по
@@ -75,16 +87,20 @@
    (артефакты — в каталоге сессии, пригодны для отладки).
 2. tmux: правый сплит панели родителя (`split-window -d -h -t $TMUX_PANE`,
    фокус не крадётся), окно переименовывается в имя агента.
-3. Запуск — только через launch-скрипт (`send-keys -l "bash <скрипт>"`) —
-   без shell-эскейпинга. Перед send-ом — умный shell-ready: capture-pane-поллинг
-   до маркера промпта (до `tmux.shellReadyMs`, по таймауту — send всё равно).
+   headless: `bash <скрипт>` поднимается detached-процессом, stdio — в
+   `<script>.log` рядом с артефактами; поверхность — pid, без терминала.
+3. Запуск — только через launch-скрипт (pane: `send-keys -l "bash <скрипт>"`,
+   headless: spawn того же скрипта) — без shell-эскейпинга. Перед send-ом в pane —
+   умный shell-ready: capture-pane-поллинг до маркера промпта (до
+   `tmux.shellReadyMs`, по таймауту — send всё равно); headless не ждёт (spawn прямой).
 4. Ребёнок пишет снапшоты активности (throttle 500ms) — по ним родитель
    классифицирует `starting / active · <tool> / waiting / stalled`. Виджет
    дополнительно считает токены/стоимость ребёнка (инкрементально из jsonl).
-5. Завершение: sidecar `<file>.exit` (done/ping/error) — fast path;
-   исчезновение панели без sidecar — crash path; sentinel
-   `__SUBAGENT_EXIT_$?` в экране — запасной детект.
-6. Результат (последний assistant-сообщение ребёнка + метаданные: токены, стоимость)
+5. Завершение: sidecar `<file>.exit` (done/ping/error) — fast path (общий для
+   pane и headless); исчезновение поверхности без sidecar — crash path; sentinel
+   `__SUBAGENT_EXIT_$?` (в экране pane / в логе headless) — запасной детект.
+6. Результат (`agent_done({summary})` — приоритет; иначе последний
+   assistant-текст ребёнка + метаданные: токены, стоимость)
    прилетает в основную сессию steer-сообщением с карточкой: статус, время, путь
    к сессии, команда `pi --resume <file>`. `Ctrl+O` — развернуть.
 7. v3: если автономный агент завершает ход **без текстового ответа**, вместо пустой
@@ -136,13 +152,14 @@ Bundled-агенты (работают из коробки, переопреде
 
 ```jsonc
 {
+	"surface": "auto",              // "auto" | "tmux" | "headless" — см. ниже
 	"tmux": {
-		"handoff": "ask",            // "ask" | "auto" | "never"
+		"handoff": "never",          // "ask" | "auto" | "never" (дефолт — не беспокоить)
 		"sessionName": "pi",         // имя tmux-сессии для handoff
 		"sessionCommand": "pi -c",   // команда нового pi (продолжить сессию)
 		"shellReadyMs": 700          // max-ожидание готовности shell (умный shell-ready; 0 = не ждать)
 	},
-	"limits": { "maxConcurrent": 6 },
+	"limits": { "maxConcurrent": 6, "maxRuntimeMs": 0 },  // maxRuntimeMs: 0 = без лимита
 	"watch": { "intervalMs": 1000 },
 	"watchdog": { "snapshotStaleMs": 30000, "stallRepingTicks": 30 },
 	"widget": { "enabled": true },
@@ -151,6 +168,16 @@ Bundled-агенты (работают из коробки, переопреде
 }
 ```
 
+- `surface` — как ребёнок получает поверхность: `auto` (дефолт) — панель внутри
+  tmux, headless-процесс вне (интерактивному без панели — warning, но спавн не
+  отказывается); `tmux` — строгая панель (вне tmux спавн падёт с подсказкой);
+  `headless` — никогда не открывать панель. Панель и headless-дети у одного
+  родителя мешаются: каждый ребёнок помнит свой бэкенд.
+- headless-ребёнок получает `PI_SUBAGENTS_PARENT_PID` и выходит, если родитель
+  умер (держать pane не за чем — сайдкар всё равно некому прочитать).
+- `limits.maxRuntimeMs` (0 = выкл) — жёсткий лимит времени ребёнка: на лимите
+  родитель шлёт Escape/SIGINT, ещё через grace 15 с убивает и отдаёт
+  error-карточку (exit 124).
 - `child.extensions` — окружение субагента: `"none"` (дефолт) — детерминированный
   ребёнок без глобальных расширений (`--no-extensions`): глобальные расширения могут
   блокировать ход ребёнка (trust-диалоги, интерактивные промпты) и дают поверхность
@@ -172,13 +199,15 @@ Bundled-агенты (работают из коробки, переопреде
   экземпляр расширения подхватывает её на `session_start`; после смены сессии
   панели живут, но учёт снимается: результат вернуть в другую беседу нельзя.
 
-- `tmux.handoff` — поведение при старте pi **вне** tmux: `ask` — спросить
-  (вариант «Never ask again» запишет `never`), `auto` — перезапустить сразу,
-  `never` — молчать. Механика: `tmux new-session -d -A -s pi 'pi --session <текущий
-  файл сессии>'` (detached-сессия, attach: `tmux a -t pi`) + graceful shutdown
-  текущего процесса — сессия продолжается внутри tmux.
-- env-оверрайды: `PI_SUBAGENTS_HANDOFF=ask|auto|never`,
-  `PI_SUBAGENTS_MAX_CONCURRENT=N`, `PI_SUBAGENTS_STALL_MS=N`,
+- `tmux.handoff` — поведение при старте pi **вне** tmux (дефолт `never`:
+  headless работает без переезда): `ask` — спросить (вариант «Never ask again»
+  запишет `never`), `auto` — перезапустить сразу. Механика: `tmux new-session -d -A -s pi
+  'pi --session <текущий файл сессии>'` (detached-сессия, attach: `tmux a -t pi`)
+  + graceful shutdown текущего процесса — сессия продолжается внутри tmux.
+- env-оверрайды: `PI_SUBAGENTS_SURFACE=auto|tmux|headless`,
+  `PI_SUBAGENTS_HANDOFF=ask|auto|never`,
+  `PI_SUBAGENTS_MAX_CONCURRENT=N`, `PI_SUBAGENTS_MAX_RUNTIME_MS=N`,
+  `PI_SUBAGENTS_STALL_MS=N`,
   `PI_SUBAGENTS_STALL_REPING_TICKS=N`, `PI_SUBAGENTS_SHELL_READY_MS=N`,
   `PI_SUBAGENTS_DISABLED=1`.
 - Флаг CLI: `--subagents-disabled` (аварийный отбой на запуск).
@@ -190,10 +219,15 @@ Bundled-агенты (работают из коробки, переопреде
 `stallRepingTicks` тиков (дефолт 30; 0 — только первое). Тихий «waiting» (ход завершён,
 сессия открыта) ложным stall не считается. Восстановление — тихо (виджет).
 
+Уведомление — не остановка. Останавливает `limits.maxRuntimeMs`: Escape →
+grace 15 с → kill → error-карточка (см. «Конфигурация»).
+
 ## Тестирование
 
 ```bash
-node test/subagents.test.mjs   # unit: конфиг, definitions, seed-режимы, tmux-команды (fake runner), watchdog, usage, shell-ready
+node test/subagents.test.mjs   # unit: конфиг, definitions, seed-режимы, tmux-команды (fake runner), watchdog,
+                               # usage, shell-ready + v4: surface/worktree/timeout/headless (включая реальные
+                               # git-worktree и spawn-процессы)/recent
 node test/smoke.test.mjs       # smoke: загрузка index.ts/child.ts через jiti
 ```
 
@@ -214,6 +248,21 @@ v2-чек-лист (2026-09-24):
     фазы worker → reviewer.
 13. Умный shell-ready: спавн на медленном shell (login-баннер) не теряет launch.
 
+v4-чек-лист (ручной прогон в tmux + вне tmux):
+14. Вне tmux (`handoff: never` по дефолту): spawn → ребёнок headless-процессом,
+    результат пришёл, `*.launch.sh.log` непустой.
+15. `surface: auto` в tmux: spawn → панель (как раньше); interactive-спавн вне
+    tmux → warning + headless.
+16. `worktree: true` → `<repo>.worktrees/<slug>-<id>` на ветке `subagent/...`,
+    общее дерево не тронуто, карточка содержит путь/ветку.
+17. `agent_done({summary})` — в карточке именно summary, а не последний текст.
+18. `PI_SUBAGENTS_MAX_RUNTIME_MS=20000` на долгой задаче → Escape, через 15 с
+    error-карточка (exit 124).
+19. `kill_agent` — панель/процесс закрыты, error-карточка (exit 137).
+20. `/subagents list` — живые + последние результаты с resume-путями.
+21. Убийство родителя (SIGKILL) при живом headless-ребёнке: ребёнок выходит
+    сам на следующем событии активности (сторож по parent pid).
+
 Ручной интеграционный чек-лист:
 
 1. В tmux: `spawn_agent {agent: <echo-агент>, task}` → виджет
@@ -222,7 +271,8 @@ v2-чек-лист (2026-09-24):
 3. `resume_agent` по файлу сессии — диалог продолжается; ответ на `agent_ping`.
 4. Заполнить `maxConcurrent` — 7-й спавн получает ошибку-лимит.
 5. Убить панель (`tmux kill-pane`) — error-карточка «surface disappeared».
-6. Запуск pi вне tmux → handoff-диалог → перезапуск внутри tmux → сплиты работают.
+6. `PI_SUBAGENTS_HANDOFF=ask` вне tmux → handoff-диалог → перезапуск внутри
+   tmux → сплиты работают (с дефолтным `never` спавн идёт headless без диалога).
 7. `PI_SUBAGENTS_DISABLED=1` / `--subagents-disabled` — spawn возвращает «disabled».
 8. Во время работы субагента — `/reload`: панель жива, виджет вернулся,
    результат пришёл как обычно.
@@ -231,15 +281,23 @@ v2-чек-лист (2026-09-24):
 
 - `PI_SUBAGENTS_DEBUG_LOG=<file>` (у child) — лог обработанных событий child-расширения
   (для отладки auto-exit/sidecar).
-- Артефакты запуска (launch-скрипт, system prompt, activity-снапшот) лежат в
+- Артефакты запуска (launch-скрипт, system prompt, activity-снапшот, а у headless
+  ещё и `*.launch.sh.log` со stdout/stderr ребёнка) лежат в
   `<sessionDir>/artifacts/<childId>/` — launch-скрипт можно перезапустить вручную
   (`bash launch.sh`) и смотреть, что именно запускается.
 - Если child завис «в диалоге» — это глобальные расширения: уберите их из child
   (`child.extensions: "none"`, дефолт) или ответьте в панели вручную.
 
-## Ограничения (v1)
+## Ограничения
 
-- Только tmux; интерфейс `MuxBackend` заложен под будущие бэкенды.
+- Ручной ввод в headless-ребёнка невозможен (нет панели) — только `resume_agent`;
+  для интерактивных агентов панель предпочтительнее (`surface: tmux` внутри tmux).
+- SIGKILL родителя оставляет живым и headless-ребёнка до конца хода — сторож по
+  `PI_SUBAGENTS_PARENT_PID` срабатывает на следующем событии активности; pane-сирот
+  добирает уборщик, headless — авто-выходом.
+- Worktree после `worktree: true` не убирается ничем: review/merge/cleanup —
+  человек (`git worktree remove <путь> && git branch -D <ветка>`).
 - `--tools` (allowlist) сужает и расширения — child-инструменты
   (`agent_done`, `agent_ping`) добавляются в список автоматически.
-- Detached-хост-сессия как альтернатива handoff — в бэклоге.
+- Канал родитель→ребёнок внутри живого хода (steer в ребёнка) есть только как
+  pane-дописывание; RPC-бэкенд (`pi --mode rpc`) — в бэклоге.

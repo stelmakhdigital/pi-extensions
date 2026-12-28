@@ -21,6 +21,7 @@ const { DEFAULT_CONFIG, loadConfig, persistHandoffPreference } = jiti("../extens
 const agents = jiti("../extensions/subagents/agents.ts");
 const session = jiti("../extensions/subagents/session.ts");
 const { createTmuxBackend } = jiti("../extensions/subagents/tmux-backend.ts");
+const { createHeadlessBackend, tailFile } = jiti("../extensions/subagents/headless-backend.ts");
 const ext = jiti("../extensions/subagents/index.ts");
 const child = jiti("../extensions/subagents/child.ts");
 const sandboxState = jiti("../extensions/sandbox-state.ts");
@@ -45,7 +46,7 @@ const emptyEnv = {};
 // ── config ──
 
 await check("config: defaults", () => {
-	assert(DEFAULT_CONFIG.tmux.handoff === "ask", "handoff default");
+	assert(DEFAULT_CONFIG.tmux.handoff === "never", "handoff default");
 	assert(DEFAULT_CONFIG.limits.maxConcurrent === 6, "maxConcurrent");
 	assert(DEFAULT_CONFIG.child.extensions === "none", "child.extensions default");
 });
@@ -89,7 +90,7 @@ await check("config: битый JSON не роняет", () => {
 	const bad = join(tmp, "bad.json");
 	writeFileSync(bad, "{oops");
 	const c = loadConfig({ cwd: tmp, env: emptyEnv, globalFile: bad });
-	assert(c.tmux.handoff === "ask", "fallback на defaults");
+	assert(c.tmux.handoff === "never", "fallback на defaults");
 });
 
 await check("config: persistHandoffPreference пишет tmux.handoff и сохраняет остальные ключи", () => {
@@ -1054,6 +1055,249 @@ await check("handoff: tmux new-session синхронно; сбой — без s
 	rmSync(dir, { recursive: true, force: true });
 });
 
+// ── v4: surface policy, worktree, timeout, headless, recent ──
+// (общий `tmp` выше уже удалён — свой каталог)
+const tmp4 = mkdtempSync(join(tmpdir(), "subagents-v4-"));
+
+await check("config: surface default + scalar из файла + env + валидация", () => {
+	assert(DEFAULT_CONFIG.surface === "auto", "surface default auto");
+	const file = join(tmp4, "surface.json");
+	writeFileSync(file, JSON.stringify({ surface: "headless" }));
+	assert(loadConfig({ cwd: tmp4, env: emptyEnv, globalFile: file, projectFile: file }).surface === "headless", "top-level scalar из файла не теряется");
+	assert(loadConfig({ cwd: tmp4, env: { PI_SUBAGENTS_SURFACE: "tmux" }, globalFile: file }).surface === "tmux", "env поверх файла");
+	const bad = join(tmp4, "surface-bad.json");
+	writeFileSync(bad, JSON.stringify({ surface: "wez" }));
+	assert(loadConfig({ cwd: tmp4, env: emptyEnv, globalFile: bad }).surface === "auto", "невалидное значение -> default");
+});
+
+await check("config: maxRuntimeMs default 0 (выкл), env, мусор -> default", () => {
+	assert(DEFAULT_CONFIG.limits.maxRuntimeMs === 0, "default 0");
+	assert(loadConfig({ cwd: tmp4, env: { PI_SUBAGENTS_MAX_RUNTIME_MS: "0" } }).limits.maxRuntimeMs === 0, "0 — валидное «выкл»");
+	assert(loadConfig({ cwd: tmp4, env: { PI_SUBAGENTS_MAX_RUNTIME_MS: "60000" } }).limits.maxRuntimeMs === 60000, "env");
+	const bad = join(tmp4, "mrt-bad.json");
+	writeFileSync(bad, JSON.stringify({ limits: { maxRuntimeMs: -5 } }));
+	assert(loadConfig({ cwd: tmp4, env: emptyEnv, globalFile: bad }).limits.maxRuntimeMs === 0, "отрицательное -> default");
+});
+
+await check("selectBackend: auto внутри/вне tmux, strict, interactive-warn", () => {
+	const sb = ext.selectBackend;
+	assert(sb({ surface: "auto", interactive: false, inTmux: true }).backendId === "tmux", "auto в tmux -> панель");
+	const outside = sb({ surface: "auto", interactive: false, inTmux: false });
+	assert(outside.backendId === "headless" && !outside.warn, "auto вне tmux -> headless без warning");
+	const inter = sb({ surface: "auto", interactive: true, inTmux: false });
+	assert(inter.backendId === "headless" && inter.warn, "interactive вне tmux -> headless + warn");
+	assert(sb({ surface: "tmux", interactive: false, inTmux: false }).backendId === "tmux", "strict tmux не фолбечится");
+	assert(sb({ surface: "headless", interactive: true, inTmux: true }).backendId === "headless", "strict headless не открывает панель");
+});
+
+await check("planWorktree: соседний каталог + уникальная ветка", () => {
+	const p = ext.planWorktree({ repoRoot: "/w/my.repo", slug: "plan-worker", id: "ab12cd34" });
+	assert(p.path === join("/w", "my.repo.worktrees", "plan-worker-ab12cd34"), `path: ${p.path}`);
+	assert(p.branch === "subagent/plan-worker-ab12cd34", `branch: ${p.branch}`);
+});
+
+await check("createWorktree: точная команда git; сбой пробрасывается", () => {
+	const calls = [];
+	ext.createWorktree({ path: "/w/repo.worktrees/x-1", branch: "subagent/x-1" }, "/w/repo", (args) => calls.push(args.join(" ")));
+	assert(calls[0] === "-C /w/repo worktree add -b subagent/x-1 /w/repo.worktrees/x-1 HEAD", `args: ${calls[0]}`);
+	let threw = false;
+	try {
+		ext.createWorktree({ path: "/p", branch: "b" }, "/r", () => { throw new Error("not a git repository"); });
+	} catch (e) {
+		threw = /not a git repository/.test(e.message);
+	}
+	assert(threw, "ошибка git пробрасывается вверх");
+});
+
+await check("launch script: PI_SUBAGENTS_PARENT_PID только для headless", () => {
+	const plain = buildLaunchScript({ r: makeRunning(), def: undefined, params: { task: "x" }, childCwd: "/p", model: undefined, childSessionFile: "/s.jsonl", autoExit: true });
+	assert(!plain.includes("PI_SUBAGENTS_PARENT_PID"), "без parentPid — нет переменной");
+	const headless = buildLaunchScript({ r: makeRunning(), def: undefined, params: { task: "x" }, childCwd: "/p", model: undefined, childSessionFile: "/s.jsonl", autoExit: true, parentPid: 4321 });
+	assert(headless.includes("PI_SUBAGENTS_PARENT_PID=4321"), "headless — pid в env-префиксе");
+});
+
+await check("nextTimeoutAction: none -> escape -> kill по grace", () => {
+	const t = ext.nextTimeoutAction;
+	const t0 = 1_000_000;
+	assert(t({ startTime: t0 }, t0, 0, 15000) === "none", "maxRuntimeMs=0 -> выкл");
+	assert(t({ startTime: t0 }, t0 + 59_000, 60_000, 15000) === "none", "до лимита");
+	assert(t({ startTime: t0 }, t0 + 60_000, 60_000, 15000) === "escape", "на лимите — escape");
+	assert(t({ startTime: t0, timeoutEscalatedTs: t0 + 60_000 }, t0 + 70_000, 60_000, 15000) === "none", "grace ещё идёт");
+	assert(t({ startTime: t0, timeoutEscalatedTs: t0 + 60_000 }, t0 + 75_000, 60_000, 15000) === "kill", "grace истёк — kill");
+});
+
+await check("pickSummary: явный summary > последний текст; пустышка -> fallback", () => {
+	const lines = [JSON.stringify({ type: "message", message: { role: "assistant", content: [{ type: "text", text: "last message" }] } })];
+	assert(ext.pickSummary({ summary: "  явный отчёт  " }, lines) === "явный отчёт", "summary с приоритетом и trim");
+	assert(ext.pickSummary({ summary: "   " }, lines) === "last message", "пустой summary -> fallback");
+	assert(ext.pickSummary(undefined, lines) === "last message", "без summary — как раньше");
+	assert(ext.pickSummary(undefined, []) === undefined, "пустой лог -> undefined");
+});
+
+await check("readExitSidecar: done с summary проходит валидацию", () => {
+	const f = join(tmp4, "sidecar-summary.jsonl");
+	writeFileSync(f, "");
+	writeFileSync(`${f}.exit`, JSON.stringify({ type: "done", exitCode: 0, summary: "готово, тесты зелёные" }));
+	const sc = readExitSidecar(f);
+	assert(sc && sc.type === "done" && sc.summary === "готово, тесты зелёные", "summary доезжает до родителя");
+	unlinkExitSidecar(f);
+});
+
+await check("headless: sendCommand -> pid-поверхность; isAlive/batchStatus по pid", async () => {
+	const script = join(tmp4, "hl.launch.sh");
+	writeFileSync(script, "#!/bin/bash\ntrue\n");
+	const spawned = [];
+	const backend = createHeadlessBackend({
+		spawnFn: (cmd, args, opts) => {
+			spawned.push({ cmd, args, opts });
+			return { pid: 424242, unref() {}, on() {} };
+		},
+		killFn: (pid) => {
+			if (pid === 424242 || pid === -424242) return; // «наш живой»
+			const e = new Error("no such process");
+			e.code = "ESRCH";
+			throw e;
+		},
+	});
+	const surface = await backend.createSurface({ name: "x" });
+	assert(surface.kind === "process" && surface.target === "", "до запуска target пуст");
+	await backend.sendCommand(surface, script);
+	assert(surface.target === "424242", `target=pid: ${surface.target}`);
+	assert(spawned[0].cmd === "bash" && spawned[0].args[0] === script && spawned[0].opts.detached === true, `spawn bash ${script} detached`);
+	assert(existsSync(`${script}.log`), "лог создан рядом со скриптом");
+	assert(await backend.isAlive(surface), "жив по pid");
+	assert(!await backend.isAlive({ kind: "process", target: "999999" }), "чужой pid мёртв");
+	const batch = await backend.batchStatus([surface, { kind: "process", target: "999999" }]);
+	assert(batch.get("424242") === true && batch.get("999999") === false, "батч по pid");
+	// captureTail читает лог (сентинел-фолбэк)
+	writeFileSync(`${script}.log`, "line1\n__SUBAGENT_EXIT_0\n");
+	const tail = await backend.captureTail(surface, 5);
+	assert(tail.includes("__SUBAGENT_EXIT_0"), `хвост лога: ${tail}`);
+	// sendEscape/close шлют сигнал группе
+	const signals = [];
+	const b2 = createHeadlessBackend({ killFn: (pid, sig) => { signals.push(`${pid}:${sig}`); } });
+	const s2 = { kind: "process", target: "555" };
+	await b2.sendEscape(s2);
+	await b2.close(s2);
+	assert(signals.join(",") === "-555:SIGINT,-555:SIGTERM", `сигналы группе: ${signals}`);
+	assert((await backend.probe()).ok, "headless probe всегда ok");
+	assert((await backend.listPanes()).size === 0, "нет панелей — уборщик молчит");
+});
+
+await check("tailFile: окно хвоста, побитый файл — пусто", () => {
+	const f = join(tmp4, "tail.txt");
+	writeFileSync(f, Array.from({ length: 200 }, (_, i) => `l${i}`).join("\n") + "\n");
+	const t = tailFile(f, 3);
+	assert(t === "l197\nl198\nl199", `3 последние: ${JSON.stringify(t)}`);
+	assert(tailFile(join(tmp4, "nope.txt"), 5) === "", "нет файла — пусто");
+});
+
+await check("worktree live: git worktree add на реальном репо, ветка от HEAD", async () => {
+	const { execFileSync } = await import("node:child_process");
+	const repo = join(tmp4, "repo");
+	mkdirSync(repo, { recursive: true });
+	const g = (...a) => execFileSync("git", ["-C", repo, ...a], { stdio: "ignore" });
+	g("init", "-b", "main");
+	writeFileSync(join(repo, "f"), "1");
+	g("add", "f");
+	g("-c", "user.email=t@t", "-c", "user.name=t", "commit", "-m", "init");
+	const plan = ext.planWorktree({ repoRoot: repo, slug: "worker", id: "live1" });
+	ext.createWorktree(plan, repo);
+	assert(existsSync(join(plan.path, "f")), "файлы HEAD в worktree");
+	const branch = execFileSync("git", ["-C", plan.path, "rev-parse", "--abbrev-ref", "HEAD"], { encoding: "utf8" }).trim();
+	assert(branch === plan.branch, `ветка ${branch}`);
+	// работа в worktree не видна основному дереву
+	writeFileSync(join(plan.path, "new"), "x");
+	assert(!existsSync(join(repo, "new")), "общее дерево не тронуто");
+});
+
+await check("headless live: реальный spawn, exit-код по сентинелу, смерть по pid", async () => {
+	const script = join(tmp4, "live.launch.sh");
+	writeFileSync(script, "#!/bin/bash\nsleep 1\necho \"__SUBAGENT_EXIT_0\"\n");
+	const backend = createHeadlessBackend();
+	const surface = await backend.createSurface({ name: "live" });
+	await backend.sendCommand(surface, script);
+	assert(/^\d+$/.test(surface.target), "pid назначен");
+	assert(await backend.isAlive(surface), "жив во время сна");
+	const deadline = Date.now() + 15_000;
+	while (await backend.isAlive(surface) && Date.now() < deadline) await new Promise((r) => setTimeout(r, 100));
+	assert(!(await backend.isAlive(surface)), "процесс завершился");
+	const tail = await backend.captureTail(surface, 10);
+	assert(/__SUBAGENT_EXIT_0/.test(tail), `сентинел в логе: ${tail}`);
+	// SIGTERM группе: живой сон должен умереть
+	const s2script = join(tmp4, "live2.launch.sh");
+	writeFileSync(s2script, "#!/bin/bash\nsleep 30\n");
+	const s2 = await backend.createSurface({ name: "live2" });
+	await backend.sendCommand(s2, s2script);
+	assert(await backend.isAlive(s2), "второй жив");
+	await backend.close(s2);
+	const d2 = Date.now() + 5_000;
+	while (await backend.isAlive(s2) && Date.now() < d2) await new Promise((r) => setTimeout(r, 50));
+	assert(!(await backend.isAlive(s2)), "SIGTERM убил группу");
+});
+
+await check("child: мёртвый родитель (headless-сторож) — ребёнок выходит, живой — работает", async () => {
+	const { spawn: nodeSpawn2 } = await import("node:child_process");
+	// надёжно мёртвый pid: короткий сон, дождаться выхода
+	const dead = nodeSpawn2("sleep", ["0"]);
+	await new Promise((r) => dead.on("exit", r));
+	const script = [
+		"import { createJiti } from 'jiti';",
+		"import { join } from 'node:path';",
+		"const j = createJiti(join(process.cwd(), 'package.json'), { cache: false });",
+		"const m = j(join(process.cwd(), 'extensions/subagents/child.ts'));",
+		"const handlers = {};",
+		"const pi = { on: (e, fn) => { handlers[e] = fn; }, registerTool: () => {} };",
+		"m.default(pi);",
+		"handlers.session_start({}, { sessionManager: { getSessionFile: () => '/tmp/x.jsonl' } });",
+		"console.log('ALIVE');",
+	].join("\n");
+	const run = (pid) => new Promise((resolve) => {
+		const p = nodeSpawn2(process.execPath, ["--input-type=module", "-e", script], {
+			env: { ...process.env, PI_SUBAGENTS_CHILD_ID: "w1", PI_SUBAGENTS_PARENT_PID: String(pid), PI_SUBAGENTS_ACTIVITY_FILE: join(tmp4, "w1.activity.json"), PI_CODING_AGENT_DIR: process.env.PI_CODING_AGENT_DIR },
+		});
+		let out = "";
+		p.stdout.on("data", (d) => { out += d; });
+		p.on("exit", (code) => resolve({ code, out }));
+	});
+	const deadRes = await run(dead.pid);
+	assert(deadRes.code === 0 && !deadRes.out.includes("ALIVE"), `мёртвый родитель: выход без ALIVE (code=${deadRes.code}, out=${JSON.stringify(deadRes.out)})`);
+	const alive = nodeSpawn2("sleep", ["3"]);
+	const aliveRes = await run(alive.pid);
+	alive.kill();
+	assert(aliveRes.out.includes("ALIVE") && aliveRes.code === 0, `живой родитель: обычный путь (${JSON.stringify(aliveRes.out)})`);
+});
+
+await check("kill_agent зарегистрирован (5 инструментов родителя)", () => {
+	const tools = [];
+	const piStub = {
+		on: () => {}, registerTool: (def) => tools.push(def), registerCommand: () => {}, registerFlag: () => {},
+		registerMessageRenderer: () => {}, getFlag: () => false,
+	};
+	ext.default(piStub);
+	const names = tools.map((t) => t.name);
+	assert(names.includes("kill_agent"), `kill_agent в реестре: ${names}`);
+	for (const n of ["spawn_agent", "agents_list", "interrupt_agent", "resume_agent"]) assert(names.includes(n), `не сломано: ${n}`);
+});
+
+await check("recent: cap реестра результатов", () => {
+	const { pushRecent, recent: reg, RECENT_CAP } = ext;
+	const start = reg.length;
+	for (let i = 0; i < RECENT_CAP + 5; i++) pushRecent({ status: "done", name: `n${i}`, id: `i${i}`, exitCode: 0, elapsedMs: 1, sessionFile: "/s.jsonl" });
+	assert(reg.length === RECENT_CAP, `cap ${RECENT_CAP}: ${reg.length}`);
+	assert(reg[reg.length - 1].name === `n${RECENT_CAP + 4}`, "старые вытесняются");
+});
+
+await check("renderStatusReport: running + recent + worktree", () => {
+	const rpt = ext.renderStatusReport(
+		[{ ...makeRunning(), finished: false, backendId: "headless", worktree: { path: "/w/x.wt/a-1", branch: "subagent/a-1" } }],
+		[{ status: "error", name: "Old", id: "o1", exitCode: 1, elapsedMs: 65_000, sessionFile: "/s/old.jsonl", errorMessage: "crash" }],
+	);
+	assert(/Scout: Auth/.test(rpt) && /headless/.test(rpt) && /subagent\/a-1/.test(rpt), `running-строка: ${rpt}`);
+	assert(/Last results \(1\)/.test(rpt) && /error  Old/.test(rpt) && /crash/.test(rpt), `recent-строка: ${rpt}`);
+});
+
 console.log(results.join("\n"));
+rmSync(tmp4, { recursive: true, force: true });
 const failed = results.filter((r) => r.startsWith("FAIL"));
 process.exit(failed.length ? 1 : 0);

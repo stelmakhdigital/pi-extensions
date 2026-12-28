@@ -3,9 +3,9 @@
  * doctor-проверки. updateWidget читает общее состояние из state.ts.
  */
 import { truncateToWidth } from "@earendil-works/pi-tui";
-import type { RunningSubagent } from "./types.ts";
+import type { RunningSubagent, SubagentResultDetails } from "./types.ts";
 import { getConfig, getCtx, running } from "./state.ts";
-import { formatClock, formatUsage } from "./util.ts";
+import { formatClock, formatElapsedMs, formatUsage } from "./util.ts";
 
 const WIDGET_KEY = "subagents";
 let lastWidgetJson = "";
@@ -68,4 +68,25 @@ export function renderDoctorReport(checks: DoctorCheck[]): string {
 			return `${mark} ${c.name}${c.detail ? ` — ${c.detail}` : ""}`;
 		})
 		.join("\n");
+}
+
+/** `/subagents list`: живые агенты + последние завершённые (реестр completion.recent). */
+export function renderStatusReport(live: RunningSubagent[], recent: SubagentResultDetails[]): string {
+	const rows = live.filter((r) => !r.finished).sort((a, b) => a.startTime - b.startTime);
+	const lines: string[] = [`Subagents — ${rows.length} running`];
+	for (const r of rows) {
+		const usage = formatUsage(r) ?? "";
+		lines.push(`  ${formatClock(r.startTime)}  ${r.name}${r.agent ? ` (${r.agent})` : ""}  ${activityLabel(r)}${usage}  ${r.backendId ?? "tmux"} ${r.surface.target || "…"}${r.worktree ? `  worktree ${r.worktree.branch}` : ""}`);
+	}
+	if (recent.length > 0) {
+		lines.push("");
+		lines.push(`Last results (${recent.length})`);
+		for (const d of [...recent].reverse()) {
+			const first = (d.status === "ping" ? d.ping?.message : d.summary ?? d.errorMessage ?? "(no final answer)")?.split("\n")[0]?.slice(0, 90) ?? "";
+			lines.push(`  ${d.status}  ${d.name}  ${formatElapsedMs(d.elapsedMs)}  ${first}`);
+			lines.push(`        ${d.sessionFile}`);
+			if (d.worktree) lines.push(`        ${d.worktree.path} (${d.worktree.branch})`);
+		}
+	}
+	return lines.join("\n");
 }

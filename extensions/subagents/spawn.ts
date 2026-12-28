@@ -4,10 +4,11 @@
  * index.ts (там living-таймер и регистрация), чтобы не было цикла модулей.
  */
 import { unlinkSync, writeFileSync, mkdirSync, existsSync } from "node:fs";
+import { execFileSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
-import { join } from "node:path";
+import { basename, dirname, join, resolve } from "node:path";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
-import type { AgentDefinition, MuxBackend, RunningSubagent, SessionMode, SurfaceRef } from "./types.ts";
+import type { AgentDefinition, BackendId, MuxBackend, RunningSubagent, SessionMode, SurfaceRef } from "./types.ts";
 import { isDisabled, loadConfig } from "./config.ts";
 import {
 	PARENT_TOOLS,
@@ -19,7 +20,7 @@ import {
 } from "./agents.ts";
 import { createChildSession, sessionsRootFor } from "./session.ts";
 import { findStaleResumedEntry, readLinesSafe } from "./completion.ts";
-import { artifactDir, ensureBackend, getConfig, getCtx, running, setConfig } from "./state.ts";
+import { artifactDir, getBackend, getConfig, getCtx, running, setConfig } from "./state.ts";
 import { COMPLETION_PROTOCOL_PROMPT, FINAL_REPORT_PROMPT } from "./prompts.ts";
 import { dropPaneRecord, writePaneRecord } from "./orphans.ts";
 import { newId, quote, slugify, basenameSafe } from "./util.ts";
@@ -86,11 +87,75 @@ export interface SpawnParams {
 	/** Докачка существующей сессии вместо новой: общий путь спавна (checks,
 	 *  surface, след, лаунчер) с resume-спецификой (cwd из заголовка, stale-запись). */
 	resume?: { sessionPath: string; message?: string; autoExit?: boolean };
+	/** Запустить ребёнка в отдельном git worktree (свежая ветка от HEAD):
+	 *  параллельные имплементоры не трогают общее рабочее дерево. */
+	worktree?: boolean;
 }
 
 export type SpawnOutcome =
-	| { ok: true; id: string; name: string; sessionFile: string; surface: string }
-	| { ok: false; error: string; code?: "disabled" | "backend" | "limit" | "unknown-agent" | "no-session" | "no-session-file" | "error" };
+	| { ok: true; id: string; name: string; sessionFile: string; surface: string; worktree?: { path: string; branch: string } }
+	| { ok: false; error: string; code?: "disabled" | "backend" | "limit" | "unknown-agent" | "no-session" | "no-session-file" | "worktree" | "error" };
+
+/**
+ * Surface policy → backend for one spawn. `auto`: pane inside tmux, headless
+ * outside (interactive children lose their pane — notify, but a headless ping
+ * round-trip beats refusing the spawn). Strict policies never fall back.
+ */
+export function selectBackend(o: {
+	surface: "auto" | "tmux" | "headless";
+	interactive: boolean;
+	inTmux: boolean;
+}): { backendId: BackendId; warn?: string } {
+	if (o.surface === "tmux") return { backendId: "tmux" };
+	if (o.surface === "headless") {
+		return o.interactive ? { backendId: "headless", warn: "interactive sub-agent without a pane (surface: headless): no stall/watch pane, use resume_agent to talk to it" } : { backendId: "headless" };
+	}
+	if (o.inTmux) return { backendId: "tmux" };
+	return o.interactive
+		? { backendId: "headless", warn: "interactive sub-agent outside tmux runs headless (no pane to type into); use resume_agent for follow-ups" }
+		: { backendId: "headless" };
+}
+
+/** Pure worktree layout: sibling dir + unique branch, reviewable after the run. */
+export function planWorktree(o: { repoRoot: string; slug: string; id: string }): { path: string; branch: string } {
+	return {
+		path: join(dirname(o.repoRoot), `${basename(o.repoRoot)}.worktrees`, `${o.slug}-${o.id}`),
+		branch: `subagent/${o.slug}-${o.id}`,
+	};
+}
+
+/** git runner seam (testing). */
+export type GitRunner = (args: string[]) => void;
+
+const defaultGitRunner: GitRunner = (args) => {
+	execFileSync("git", args, { stdio: ["ignore", "pipe", "pipe"] });
+};
+
+/** Create the worktree (fresh branch from HEAD). Throws with git's message on failure. */
+export function createWorktree(plan: { path: string; branch: string }, repoRoot: string, runner: GitRunner = defaultGitRunner): void {
+	runner(["-C", repoRoot, "worktree", "add", "-b", plan.branch, plan.path, "HEAD"]);
+}
+
+/** Best-effort rollback of a worktree we just created (spawn failed afterwards). */
+function removeWorktree(plan: { path: string; branch: string }, repoRoot: string): void {
+	try {
+		execFileSync("git", ["-C", repoRoot, "worktree", "remove", "--force", plan.path], { stdio: "ignore" });
+	} catch {}
+	try {
+		execFileSync("git", ["-C", repoRoot, "branch", "-D", plan.branch], { stdio: "ignore" });
+	} catch {}
+}
+
+/** Repo root for a worktree spawn, or an error string for the spawn outcome. */
+function resolveRepoRoot(cwd: string): { ok: true; root: string } | { ok: false; error: string } {
+	try {
+		const root = execFileSync("git", ["-C", cwd, "rev-parse", "--show-toplevel"], { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim();
+		if (!root) return { ok: false, error: `git rev-parse --show-toplevel returned empty for ${cwd}` };
+		return { ok: true, root };
+	} catch (err) {
+		return { ok: false, error: `worktree spawn needs a git repo (${cwd}): ${(err as Error).message.split("\n")[0]}` };
+	}
+}
 
 export function buildLaunchScript(opts: {
 	r: RunningSubagent;
@@ -103,6 +168,9 @@ export function buildLaunchScript(opts: {
 	resumeMessage?: string;
 	autoExit: boolean;
 	childExtensions?: "none" | "all";
+	/** Headless children watch this pid and exit when it dies (no pane to keep them);
+	 *  tmux children intentionally survive a parent crash, so the var stays unset there. */
+	parentPid?: number;
 }): string {
 	const { r, def, params, childCwd, model, systemPromptFile, childSessionFile, resumeMessage, autoExit } = opts;
 	const skills = (params.skills ?? def?.skills ?? "")
@@ -144,6 +212,7 @@ export function buildLaunchScript(opts: {
 		`PI_SUBAGENTS_SESSION_FILE=${quote(r.sessionFile)}`,
 		`PI_SUBAGENTS_AUTO_EXIT=${autoExit ? "1" : "0"}`,
 		"PI_CMDER_ROLE=agent",
+		...(opts.parentPid ? [`PI_SUBAGENTS_PARENT_PID=${opts.parentPid}`] : []),
 		...(spawning ? ["PI_SUBAGENTS_SPAWNING=1"] : []),
 	].join(" ");
 
@@ -179,11 +248,17 @@ export async function spawnAgentInternal(params: SpawnParams, pi: ExtensionAPI):
 		return { ok: false, error: `Unknown agent "${params.agent}". Available: ${available}`, code: "unknown-agent" };
 	}
 
-	const probe = await ensureBackend().probe();
+	const autoExitEarly = def?.autoExit ?? true;
+	const interactiveEarly = params.interactive ?? def?.interactive ?? !autoExitEarly;
+	const sel = selectBackend({ surface: config.surface, interactive: interactiveEarly, inTmux: !!process.env.TMUX });
+	if (sel.warn) getCtx()?.ui.notify(`subagents: ${sel.warn}`, "warning");
+	const backend = getBackend(sel.backendId);
+
+	const probe = await backend.probe();
 	if (!probe.ok) {
 		return {
 			ok: false,
-			error: `Subagents need pi to run inside tmux (${probe.detail ?? "tmux unavailable"}). Start pi with: tmux new -A -s ${quote(config.tmux.sessionName)} '${config.tmux.sessionCommand}'.`,
+			error: `Subagents need pi to run inside tmux (${probe.detail ?? "tmux unavailable"}). Start pi with: tmux new -A -s ${quote(config.tmux.sessionName)} '${config.tmux.sessionCommand}', or set surface: "auto"/"headless".`,
 			code: "backend",
 		};
 	}
@@ -211,7 +286,8 @@ export async function spawnAgentInternal(params: SpawnParams, pi: ExtensionAPI):
 			id,
 			name: plan.displayName,
 			task: rp.message ?? "(resumed session)",
-			surface: { kind: "pane", target: "" },
+			surface: sel.backendId === "headless" ? { kind: "process", target: "" } : { kind: "pane", target: "" },
+			backendId: sel.backendId,
 			sessionFile: rp.sessionPath,
 			activityFile: join(dir, `resume-${id}.activity.json`),
 			launchScript: join(dir, `resume-${id}.launch.sh`),
@@ -247,19 +323,40 @@ export async function spawnAgentInternal(params: SpawnParams, pi: ExtensionAPI):
 					resumeMessage: rp.message,
 					autoExit: r.autoExit,
 					childExtensions: config.child?.extensions,
+					parentPid: sel.backendId === "headless" ? process.pid : undefined,
 				}),
-			{ shellReadyMs: config.tmux.shellReadyMs },
+			{ backend, shellReadyMs: config.tmux.shellReadyMs },
 		);
 	}
 
 	const id = newId();
 	const name = params.name?.trim() || def?.name || "subagent";
-	const childCwd = resolveChildCwd(def, params.cwd, ctx.cwd);
+	let childCwd = resolveChildCwd(def, params.cwd, ctx.cwd);
 	const mode: SessionMode = resolveSessionMode(def, params.fork);
 	// Auto-exit is the default contract ("result is delivered automatically").
 	// Interactive agents (auto-exit: false) rely on agent_done instead.
 	const autoExit = def?.autoExit ?? true;
 	const interactive = params.interactive ?? def?.interactive ?? !autoExit;
+
+	// Worktree spawn: fresh branch + sibling worktree from the repo root, the
+	// child works there and the tree stays reviewable after it exits.
+	let worktree: { path: string; branch: string } | undefined;
+	let worktreeRoot: string | undefined;
+	if (params.worktree) {
+		const root = resolveRepoRoot(childCwd);
+		if (!root.ok) {
+			running.delete(id);
+			return { ok: false, error: root.error, code: "worktree" };
+		}
+		worktreeRoot = root.root;
+		worktree = planWorktree({ repoRoot: root.root, slug: slugify(name), id });
+		try {
+			createWorktree(worktree, root.root);
+		} catch (err) {
+			return { ok: false, error: `Failed to create worktree: ${(err as Error).message.split("\n")[0]}`, code: "worktree" };
+		}
+		childCwd = worktree.path;
+	}
 
 	const branchEntries =
 		mode === "fork" ? ((ctx.sessionManager.getBranch() as unknown as Array<Record<string, unknown>>).filter((e) => e?.type !== "session")) : undefined;
@@ -280,7 +377,8 @@ export async function spawnAgentInternal(params: SpawnParams, pi: ExtensionAPI):
 		name,
 		agent: params.agent,
 		task: params.task,
-		surface: { kind: "pane", target: "" },
+		surface: sel.backendId === "headless" ? { kind: "process", target: "" } : { kind: "pane", target: "" },
+		backendId: sel.backendId,
 		sessionFile: session.file,
 		activityFile: join(dir, `${slugify(name)}-${id}.activity.json`),
 		launchScript: join(dir, `${slugify(name)}-${id}.launch.sh`),
@@ -289,6 +387,7 @@ export async function spawnAgentInternal(params: SpawnParams, pi: ExtensionAPI):
 		interactive,
 		phase: "starting",
 		stallPingSent: false,
+		worktree,
 		finished: false,
 	};
 
@@ -322,56 +421,62 @@ export async function spawnAgentInternal(params: SpawnParams, pi: ExtensionAPI):
 				childSessionFile: session.file,
 				autoExit,
 				childExtensions: config.child?.extensions,
+				parentPid: sel.backendId === "headless" ? process.pid : undefined,
 			});
 		},
-		{ unlinkOnSurfaceFail: session.file, shellReadyMs: config.tmux.shellReadyMs },
+		{ backend, unlinkOnSurfaceFail: session.file, shellReadyMs: config.tmux.shellReadyMs, onRollback: worktree && worktreeRoot ? () => removeWorktree(worktree!, worktreeRoot!) : undefined },
 	);
 }
 
 /**
- * Общий хвост spawn и resume: панель → след → скрипт → запуск, с откатом при
- * сбое. Раньше хвост был продублирован в resume_agent и разъезжался с каждым
- * изменением spawn (след, откат, квестия).
+ * Общий хвост spawn и resume: поверхность → след (pane-only) → скрипт → запуск,
+ * с откатом при сбое. Бэкенд передаётся явно: у одного родителя могут жить и
+ * панели, и headless-дети (surface: auto с примесью interactive/strict).
  */
 async function launchChild(
 	r: RunningSubagent,
 	buildScript: () => string,
-	opts: { unlinkOnSurfaceFail?: string; shellReadyMs: number },
+	opts: { backend: MuxBackend; unlinkOnSurfaceFail?: string; shellReadyMs: number; onRollback?: () => void },
 ): Promise<SpawnOutcome> {
-	let surface;
-	try {
-		surface = await ensureBackend().createSurface({ name: r.name });
-	} catch (err) {
+	const rollback = () => {
 		running.delete(r.id);
 		hooks.updateWidget();
+		opts.onRollback?.();
+	};
+	let surface;
+	try {
+		surface = await opts.backend.createSurface({ name: r.name });
+	} catch (err) {
+		rollback();
 		if (opts.unlinkOnSurfaceFail) {
 			try {
 				unlinkSync(opts.unlinkOnSurfaceFail);
 			} catch {}
 		}
-		return { ok: false, error: `Failed to create tmux surface: ${(err as Error).message}`, code: "backend" };
+		return { ok: false, error: `Failed to create surface: ${(err as Error).message}`, code: "backend" };
 	}
 	r.surface = surface;
-	// Панель есть, pi ещё может не подняться — след обязан существовать уже сейчас.
-	writePaneRecord(r, surface.target);
+	// Pane-след нужен только уборщику сирот; headless-ребёнок — наш собственный
+	// процесс, его следы — мусор. Панель есть, pi ещё может не подняться —
+	// след обязан существовать уже сейчас.
+	if (surface.kind === "pane") writePaneRecord(r, surface.target);
 
 	writeFileSync(r.launchScript, buildScript(), "utf8");
 
 	try {
-		// Smart shell-ready: wait for a prompt marker (max shellReadyMs), then send.
-		await waitForShellReady(ensureBackend(), surface, opts.shellReadyMs);
-		await ensureBackend().sendCommand(surface, r.launchScript);
+		// Smart shell-ready: pane-only (headless не shell, spawn прямой).
+		if (surface.kind === "pane") await waitForShellReady(opts.backend, surface, opts.shellReadyMs);
+		await opts.backend.sendCommand(surface, r.launchScript);
 	} catch (err) {
-		running.delete(r.id);
-		hooks.updateWidget();
+		rollback();
 		try {
-			await ensureBackend().close(surface);
+			await opts.backend.close(surface);
 		} catch {}
-		if (!(await ensureBackend().isAlive(surface))) dropPaneRecord(r);
+		if (surface.kind === "pane" && !(await opts.backend.isAlive(surface))) dropPaneRecord(r);
 		return { ok: false, error: `Failed to launch sub-agent: ${(err as Error).message}`, code: "error" };
 	}
 
-	return { ok: true, id: r.id, name: r.name, sessionFile: r.sessionFile, surface: surface.target };
+	return { ok: true, id: r.id, name: r.name, sessionFile: r.sessionFile, surface: surface.target, ...(r.worktree ? { worktree: r.worktree } : {}) };
 }
 
 /** План resume: cwd из заголовка сессии (если жив), имя и режим auto-exit. */

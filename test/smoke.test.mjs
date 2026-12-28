@@ -659,8 +659,8 @@ print(found)`,
 	pi.registerMessageRenderer = () => {};
 	subagentsExt.default(pi);
 
-	await check("subagents: 4 инструмента зарегистрированы", () => {
-		for (const name of ["spawn_agent", "agents_list", "interrupt_agent", "resume_agent"]) {
+	await check("subagents: 5 инструментов зарегистрированы", () => {
+		for (const name of ["spawn_agent", "agents_list", "interrupt_agent", "resume_agent", "kill_agent"]) {
 			if (!pi.tools.find((t) => t.name === name)) throw new Error("нет " + name);
 		}
 	});

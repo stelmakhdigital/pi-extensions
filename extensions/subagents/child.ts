@@ -22,6 +22,9 @@ import { contentHasText } from "./session.ts";
 const CHILD_ID = process.env.PI_SUBAGENTS_CHILD_ID ?? "";
 const ACTIVITY_FILE = process.env.PI_SUBAGENTS_ACTIVITY_FILE ?? "";
 const AUTO_EXIT = process.env.PI_SUBAGENTS_AUTO_EXIT === "1";
+// Headless children only: the parent pid — no pane to survive in, so a dead
+// parent means nobody will ever read our sidecar; exit instead of burning tokens.
+const PARENT_PID = Number(process.env.PI_SUBAGENTS_PARENT_PID ?? "") || 0;
 const SNAPSHOT_THROTTLE_MS = 500;
 
 function sessionFile(ctx: ExtensionContext): string | undefined {
@@ -94,6 +97,7 @@ export default function subagentsChild(pi: ExtensionAPI): void {
 
 	function writeSnapshot(force = false): void {
 		if (!ACTIVITY_FILE) return;
+		checkParentAlive();
 		const now = Date.now();
 		if (!force && now - lastWrite < SNAPSHOT_THROTTLE_MS) return;
 		lastWrite = now;
@@ -124,6 +128,21 @@ export default function subagentsChild(pi: ExtensionAPI): void {
 			if (messages[i]?.role === "assistant") return messages[i].stopReason;
 		}
 		return undefined;
+	}
+
+	let parentGone = false;
+	function checkParentAlive(): void {
+		if (!PARENT_PID || parentGone) return;
+		try {
+			process.kill(PARENT_PID, 0);
+		} catch (e) {
+			if ((e as NodeJS.ErrnoException).code === "EPERM") return; // foreign but alive
+			parentGone = true;
+			// Parent is gone: close quietly (sidecar would go unread anyway).
+			try {
+				process.exit(0);
+			} catch {}
+		}
 	}
 
 	pi.on("session_start", () => {
@@ -243,11 +262,13 @@ export default function subagentsChild(pi: ExtensionAPI): void {
 		name: "agent_done",
 		label: "agent_done",
 		description:
-			"Mark this sub-agent task as complete. The session exits immediately and the parent agent receives your final summary (your last assistant message). Call it only when the task is fully done.",
-		parameters: Type.Object({}),
-		async execute(_toolCallId, _params, _signal, _onUpdate, ctx) {
+			"Mark this sub-agent task as complete. The session exits immediately and the parent receives your result. Prefer passing `summary` (what was done, what was verified, what was left): it is delivered verbatim and beats your last assistant message. Without it the parent falls back to your last text message.",
+		parameters: Type.Object({
+			summary: Type.Optional(Type.String({ description: "Final report for the parent agent (done / verified / left)." })),
+		}),
+		async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
 			sidecarWritten = true;
-			writeSidecar(ctx, { type: "done", exitCode: 0 });
+			writeSidecar(ctx, { type: "done", exitCode: 0, ...(params.summary ? { summary: String(params.summary) } : {}) });
 			ctx.shutdown();
 			return { content: [{ type: "text", text: "Marked done; session is closing." }], details: { status: "done" } };
 		},
