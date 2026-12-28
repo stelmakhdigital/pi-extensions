@@ -1291,8 +1291,11 @@ await check("child: мёртвый родитель (headless-сторож) — 
 await check("launch script: headless — --print (нет TTY), pane — интерактив", () => {
 	const headless = buildLaunchScript({ r: makeRunning(), def: undefined, params: { task: "x" }, childCwd: "/p", model: undefined, childSessionFile: "/s.jsonl", autoExit: true, parentPid: 1, print: true });
 	assert(/pi [^\n]*--print/.test(headless), `--print в headless: ${headless.split("\n")[3]?.slice(0, 160)}`);
+	// print-флаг окружения: child.ts по нему НЕ зовёт ctx.shutdown() (abort-путь
+	// в --print сносит группу процессов до echo sentinel — живой прогон 2026-12-28)
+	assert(headless.includes("PI_SUBAGENTS_PRINT=1"), "env PI_SUBAGENTS_PRINT для print-детей");
 	const pane = buildLaunchScript({ r: makeRunning(), def: undefined, params: { task: "x" }, childCwd: "/p", model: undefined, childSessionFile: "/s.jsonl", autoExit: true });
-	assert(!pane.includes("--print"), "pane без --print");
+	assert(!pane.includes("--print") && !pane.includes("PI_SUBAGENTS_PRINT"), "pane без print-флага");
 });
 
 await check("regression: session_shutdown(quit) не падает (closesSurfacesOnShutdown импортирован)", async () => {

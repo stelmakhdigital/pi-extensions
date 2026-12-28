@@ -219,6 +219,9 @@ export function buildLaunchScript(opts: {
 		"PI_CMDER_ROLE=agent",
 		...(opts.parentPid ? [`PI_SUBAGENTS_PARENT_PID=${opts.parentPid}`] : []),
 		...(spawning ? ["PI_SUBAGENTS_SPAWNING=1"] : []),
+		// print-ребёнок не должен звать ctx.shutdown(): в --print это abort-путь,
+		// который сносит группу процессов до echo sentinel (child.ts читает флаг).
+		...(opts.print ? ["PI_SUBAGENTS_PRINT=1"] : []),
 	].join(" ");
 
 	return [

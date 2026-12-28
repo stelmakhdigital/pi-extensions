@@ -25,6 +25,11 @@ const AUTO_EXIT = process.env.PI_SUBAGENTS_AUTO_EXIT === "1";
 // Headless children only: the parent pid — no pane to survive in, so a dead
 // parent means nobody will ever read our sidecar; exit instead of burning tokens.
 const PARENT_PID = Number(process.env.PI_SUBAGENTS_PARENT_PID ?? "") || 0;
+// print-режим (headless-дети): ctx.shutdown() внутри `pi --print` идёт по abort-
+// пути — pi сносит собственную группу процессов, родительский bash не доходит
+// до echo sentinel, лог кончается «Request aborted». В конце хода pi выходит
+// сам, поэтому в print-режиме shutdown не зовём; в инструментах — process.exit.
+const PRINT_MODE = process.env.PI_SUBAGENTS_PRINT === "1";
 const SNAPSHOT_THROTTLE_MS = 500;
 
 function sessionFile(ctx: ExtensionContext): string | undefined {
@@ -188,7 +193,7 @@ export default function subagentsChild(pi: ExtensionAPI): void {
 		const errorMessage = stopReason === "error" ? summarizeLastAssistantError(messages) : undefined;
 		if (errorMessage) {
 			writeSidecar(ctx, { type: "error", exitCode: 1, errorMessage });
-			ctx.shutdown();
+			if (!PRINT_MODE) ctx.shutdown();
 			return;
 		}
 
@@ -206,14 +211,14 @@ export default function subagentsChild(pi: ExtensionAPI): void {
 					"Resume this session with resume_agent and ask it to write a final report for the task; " +
 					"if the task was actually completed, ask only for the report.",
 			});
-			dbg("agent_end:no-answer", "ping sidecar written, shutdown requested");
-			ctx.shutdown();
+			dbg("agent_end:no-answer", "ping sidecar written");
+			if (!PRINT_MODE) ctx.shutdown();
 			return;
 		}
 
 		writeSidecar(ctx, { type: "done", exitCode: 0 });
-		dbg("agent_end:auto-exit", "sidecar written, shutdown requested");
-		ctx.shutdown();
+		dbg("agent_end:auto-exit", "sidecar written");
+		if (!PRINT_MODE) ctx.shutdown();
 	});
 
 	pi.on("turn_start", () => {
@@ -276,7 +281,8 @@ export default function subagentsChild(pi: ExtensionAPI): void {
 		async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
 			sidecarWritten = true;
 			writeSidecar(ctx, { type: "done", exitCode: 0, ...(params.summary ? { summary: String(params.summary) } : {}) });
-			ctx.shutdown();
+			if (PRINT_MODE) process.exit(0);
+			else ctx.shutdown();
 			return { content: [{ type: "text", text: "Marked done; session is closing." }], details: { status: "done" } };
 		},
 	});
@@ -292,7 +298,8 @@ export default function subagentsChild(pi: ExtensionAPI): void {
 		async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
 			sidecarWritten = true;
 			writeSidecar(ctx, { type: "ping", exitCode: 0, message: params.message });
-			ctx.shutdown();
+			if (PRINT_MODE) process.exit(0);
+			else ctx.shutdown();
 			return { content: [{ type: "text", text: "Ping sent to the parent; session is closing." }], details: { status: "ping" } };
 		},
 	});
