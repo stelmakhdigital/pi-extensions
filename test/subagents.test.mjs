@@ -1134,6 +1134,11 @@ await check("pickSummary: явный summary > последний текст; п
 	assert(ext.pickSummary(undefined, []) === undefined, "пустой лог -> undefined");
 });
 
+await check("resultText: error — одна точка после сообщения (хвостовая не дублируется)", () => {
+	const t = ext.resultText("error", "x", undefined, undefined, "Killed via kill_agent.", "/s.jsonl");
+	assert(t.includes("FAILED: Killed via kill_agent. Session:"), `без «..»: ${t}`);
+});
+
 await check("readExitSidecar: done с summary проходит валидацию", () => {
 	const f = join(tmp4, "sidecar-summary.jsonl");
 	writeFileSync(f, "");

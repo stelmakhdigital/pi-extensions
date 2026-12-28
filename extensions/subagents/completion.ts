@@ -18,7 +18,9 @@ export function resultText(status: ResultStatus, name: string, summary?: string,
 		return `Sub-agent "${name}" needs help: ${ping?.message ?? ""}\nSession: ${sessionFile ?? "(unknown)"} — respond with resume_agent (sessionPath + message).`;
 	}
 	if (status === "error") {
-		return `Sub-agent "${name}" FAILED: ${errorMessage ?? "unknown error"}. Session: ${sessionFile ?? "(unknown)"}`;
+		// хвостовая точка снята: шаблон ниже сам ставит разделитель, иначе карточка «FAILED: ...x..»
+		const msg = (errorMessage ?? "unknown error").trim().replace(/\.+$/, "");
+		return `Sub-agent "${name}" FAILED: ${msg}. Session: ${sessionFile ?? "(unknown)"}`;
 	}
 	if (!summary) {
 		return `Sub-agent "${name}" finished, but did not write a final answer (empty summary). If an answer is needed — resume_agent (sessionPath + message asking for a final report).\nSession: ${sessionFile ?? "(unknown)"}`;

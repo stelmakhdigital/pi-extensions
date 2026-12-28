@@ -336,10 +336,10 @@ pi update --extensions   # обновить пакеты (подтянет ак�
 }
 ```
 
-Даст инструменты `spawn_agent` / `agents_list` / `interrupt_agent` /
-`resume_agent`, команду `/spawn` и live-виджет подагентов. Требует pi внутри
-tmux (`tmux new -A -s pi 'pi'`); вне tmux при старте предложит handoff.
-Детали — в `extensions/subagents/README.md`.
+Даст инструменты `spawn_agent` / `agents_list` / `interrupt_agent` / `kill_agent` /
+`resume_agent`, команды `/spawn` и `/subagents`, live-виджет подагентов. tmux
+не обязателен (`surface: auto`): внутри tmux — видимая панель, вне —
+headless-процесс с логом. Детали — в `extensions/subagents/README.md`.
 
 ### Только скиллы
 
@@ -588,13 +588,21 @@ extensions/
     APPEND_SYSTEM.md          # канонический текст харнесс-правил (первая строка — маркер дедупликации)
     AGENTS.md                 # канонический текст глобальных правил работы (machine-local AGENTS.md приоритетнее)
   subagents/
-    index.ts                  # родитель: инструменты, watch, виджет, steer, handoff
-    child.ts                  # дочернее: agent_done/agent_ping, снапшоты активности
-    tmux-backend.ts           # tmux-реализация MuxBackend (injectable runner)
+    index.ts                  # родитель: инструменты, watch, виджет, steer, doctor/list
+    child.ts                  # дочернее: agent_done({summary})/agent_ping, снапшоты, сторож parent-pid
+    tmux-backend.ts           # поверхность: панель tmux (injectable runner)
+    headless-backend.ts       # поверхность: detached-процесс с логом (pid-лайфцикл)
+    spawn.ts                  # surface-политика, launch-скрипт, worktree, spawnAgentInternal
+    completion.ts             # сайдкары, finishSubagent, реестр recent
+    orphans.ts                # след панели и уборщик сирот (pane-only)
+    watch.ts                  # чистые политики watchdog (фазы, stall, timeout)
+    render.ts                 # виджет футера, отчёты doctor/list
     session.ts                # детерминированные файлы сессий, seed (standalone/lineage/fork)
     agents.ts                 # discovery agent-definitions + frontmatter
     config.ts                 # конфиг: defaults < global < project < env
+    handoff.ts                # опциональный переезд pi в tmux (tmux.handoff)
     types.ts                  # MuxBackend, снапшоты, results
+    state.ts                  # общее состояние (running/recent/backends), глобальная карта /reload
 sandbox/
   Dockerfile                  # pi-контур для недоверенного кода (см. sandbox/README.md)
   README.md
