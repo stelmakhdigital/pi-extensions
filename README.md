@@ -23,6 +23,7 @@
 | [gen-speed](extensions/gen-speed/) | Бейдж скорости генерации и TTFT | всегда включено |
 | [toolcall-heal](extensions/toolcall-heal/) | Автоповтор вызова инструмента, испорченного tool-call парсером сервера модели (vLLM) | всегда включено |
 | [system-rules](extensions/system-rules/) | Дописывает правила репозитория (`APPEND_SYSTEM.md`, `AGENTS.md`) в system prompt каждого хода — переносимость харнесс-правил через пакет | всегда включено, `--system-rules-disabled` |
+| [session-media-guard](extensions/session-media-guard/) | Временная фильтрация PNG/JPEG вложений по RGB-бюджету; append-only `context_edit`, без автоповторов | всегда включено (Pi 1.12+) |
 
 Порядок строк — порядок загрузки, он значим (см. [Порядок загрузок](#порядок-загрузок)).
 Подробности — в README каждого расширения (ссылка в таблице) и в разделах ниже.
@@ -196,6 +197,7 @@ pi update --extensions   # обновить пакеты (подтянет ак�
 | gen-speed | `extensions/gen-speed/*` |
 | toolcall-heal | `extensions/toolcall-heal/*` |
 | system-rules | `extensions/system-rules/*` |
+| session-media-guard | `extensions/session-media-guard/*` |
 
 Далее — пример для каждого (глобальные настройки `~/.pi/agent/settings.json`).
 
@@ -587,6 +589,9 @@ extensions/
     index.ts                  # дописка APPEND_SYSTEM.md/AGENTS.md в system prompt (before_agent_start, дедуп по маркеру/наличию файла)
     APPEND_SYSTEM.md          # канонический текст харнесс-правил (первая строка — маркер дедупликации)
     AGENTS.md                 # канонический текст глобальных правил работы (machine-local AGENTS.md приоритетнее)
+  session-media-guard/
+    index.ts                  # контекстные хуки и append-only context_edit
+    media.ts                  # RGB-бюджет PNG/JPEG и временная фильтрация
   subagents/
     index.ts                  # родитель: инструменты, watch, виджет, steer, doctor/list
     child.ts                  # дочернее: agent_done({summary})/agent_ping, снапшоты, сторож parent-pid
