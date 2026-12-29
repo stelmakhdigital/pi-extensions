@@ -44,7 +44,9 @@ async function scenario() {
 	try {
 		const base = Tfresh("new-session", "-d", "-s", "probe", "-x", "300", "-y", "80", "-P", "-F", "#{pane_id}");
 		const shell1 = T("split-window", "-d", "-h", "-t", base, "-P", "-F", "#{pane_id}");
-		const live = T("split-window", "-d", "-h", "-t", base, "-P", "-F", "#{pane_id}", "sleep 300");
+		// tmux may report the wrapping shell before exec; make the intended
+		// non-shell fixture deterministic on loaded CI runners too.
+		const live = T("split-window", "-d", "-h", "-t", base, "-P", "-F", "#{pane_id}", "exec sleep 300");
 		const dead = T("split-window", "-d", "-h", "-t", base, "-P", "-F", "#{pane_id}");
 		T("setw", "-t", T("display-message", "-p", "-t", dead, "#{window_id}"), "remain-on-exit", "on");
 		T("respawn-pane", "-k", "-t", dead, "false"); // команда выдохнет — панель останется мёртвой
