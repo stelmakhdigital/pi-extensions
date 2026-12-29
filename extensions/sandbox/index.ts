@@ -50,7 +50,7 @@ import { registerSandboxProbe } from "../sandbox-state.ts";
 type Level = "off" | "dev" | "untrusted" | "vm";
 type Platform = "linux" | "macos" | "unsupported";
 
-const STATUS_KEY = " z-sandbox"; // ведущий пробел: не обрезается футером; "z-": бейдж после иконок graft/ponytail (localeCompare)
+const STATUS_KEY = " z-sandbox"; // ведущий пробел: не обрезается футером; "z-": бейдж после иконок graft/другие расширения (localeCompare)
 const SCRIPT_IN_SANDBOX = "/run/pi-sbx-cmd.sh";
 
 /** Варианты стартового промпта «Доверяешь ли ты этому проекту?» */

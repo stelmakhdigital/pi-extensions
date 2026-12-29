@@ -39,7 +39,7 @@ export { lineOf } from "./scan.ts";
 
 // Ключ с пробелом в начале: футер сортирует статусы по алфавиту, бейдж не
 // обрезается (см. аналогичный комментарий в bash-guard/dir-guard).
-const STATUS_KEY = " z-text-guard"; // "z-": бейдж после иконок graft/ponytail
+const STATUS_KEY = " z-text-guard"; // "z-": бейдж после иконок graft/другие расширения
 
 const _isSubagent = IS_SUBAGENT;
 

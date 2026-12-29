@@ -48,7 +48,7 @@ EXTRA_SKILL_ROOTS = ([Path(x).expanduser() for x in _roots.split(os.pathsep) if 
 def _frontmatter(text: str) -> dict:
     """name/description из YAML-шапки. Без yaml: нужны строки значения,
     включая блочные скаляры (`description: >-` + переносы), иначе реальный вес
-    description мерится неверно (blk у orca/ponytail — 600+ символов)."""
+    description мерится неверно (blk у orca/внешний пакет — 600+ символов)."""
     m = re.match(r"^---\n(.*?)\n(?:---|\.\.\.)", text, re.S)
     if not m:
         return {}

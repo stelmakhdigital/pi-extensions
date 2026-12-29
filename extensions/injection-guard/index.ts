@@ -55,7 +55,7 @@ import { DEFAULT_MODE, emptyConfig, readConfig, validMode, type Config, type Mod
  * слои получают только параметрами.
  */
 
-const STATUS_KEY = " z-inj-guard"; // "z-": бейдж после иконок graft/ponytail (localeCompare)
+const STATUS_KEY = " z-inj-guard"; // "z-": бейдж после иконок graft/другие расширения (localeCompare)
 
 const _isSubagent = IS_SUBAGENT;
 

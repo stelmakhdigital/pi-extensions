@@ -43,7 +43,7 @@ import { isYolo } from "../yolo-mode.ts";
 
 // Ключ с пробелом в начале: футер сортирует статусы по алфавиту, и предупреждение
 // не обрезается truncateToWidth (см. аналогичный комментарий в bash-guard).
-const STATUS_KEY = " z-dir-guard"; // "z-": бейдж после иконок graft/ponytail (localeCompare)
+const STATUS_KEY = " z-dir-guard"; // "z-": бейдж после иконок graft/другие расширения (localeCompare)
 
 const _isSubagent = IS_SUBAGENT;
 

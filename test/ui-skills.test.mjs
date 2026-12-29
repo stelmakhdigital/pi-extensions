@@ -310,35 +310,55 @@ check("ui-review: ревью кода экранов плюс дев-серве�
 	}
 });
 
-check("backend-review: манифест, делегирование метода, чеклист бэкенда", () => {
+check("repo-audit: манифест и inline метод", () => {
+	const skills = JSON.parse(read("package.json")).pi.skills;
+	assert(skills.includes("skills/repo-audit"), "repo-audit нет в pi.skills");
+	const meta = frontmatter(read("skills", "repo-audit", "SKILL.md"));
+	assert(meta.name === "repo-audit", `name=${meta.name}`);
+	assert((meta.description || "").length > 60, "description слишком короткий для роутинга");
+	const text = read("skills", "repo-audit", "SKILL.md");
+	assert(text.includes("disable-model-invocation: true"), "repo-audit должен быть explicit-only");
+	for (const needle of ["Область и нагрузка", "Main flows", "concrete case", "Must fix", "Not checked", "Verdict", "diff", "20 находок", "опущ", "Если находок нет", "Verdict: Healthy. Nothing to fix.", "git diff --cached", "git ls-files"]) {
+		assert(text.includes(needle), `в repo-audit нет про ${needle}`);
+	}
+});
+
+check("review skills: read-only git inspection is allowed", () => {
+	for (const name of ["repo-audit", "backend-review"]) {
+		const text = skillText(name);
+		assert(text.includes("read-only `git status`"), `${name}: read-only git inspection is not allowed`);
+		assert(text.includes("mutating git operations prohibited"), `${name}: mutating git prohibition is missing`);
+	}
+});
+
+check("backend-review: манифест, self-contained метод, чеклист бэкенда", () => {
 	const skills = JSON.parse(read("package.json")).pi.skills;
 	assert(skills.includes("skills/backend-review"), "backend-review нет в pi.skills");
+	assert(skills.includes("skills/repo-audit"), "repo-audit нет в pi.skills");
 	const meta = frontmatter(read("skills", "backend-review", "SKILL.md"));
 	assert(meta.name === "backend-review", `name=${meta.name}`);
 	assert((meta.description || "").length > 60, "description слишком короткий для роутинга");
 	const text = skillText("backend-review");
-	// метод, порядок важности и формат отчёта живут в ponytail-review — здесь только специфика домена
-	assert(text.includes("ponytail-review"), "нет ссылки на ponytail-review");
-	assert(text.includes("ponytail-audit"), "нет роутинга на ponytail-audit для ревью целиком");
-	assert(/Смена протокола не отменяет/.test(text), "не сказано, что чеклист применяется в обоих протоколах");
+	assert(!text.includes("/skill:repo-audit"), "backend-review содержит автоматический slash-вызов");
+	assert(text.includes("diff/commit/PR"), "backend-review не ограничен diff/commit/PR");
 	assert(/не менять|только отч\u00ebт/.test(text), "нет ограничения «без правок»");
-	for (const needle of ["миграц", "индекс", "идемпот", "таймзон", "стектрейс", "сломает текущих", "go.mod", "генератор", "nullable"]) {
+	for (const needle of ["Область и метод", "concrete case", "Must fix", "Not checked", "Verdict", "20 находок", "Каждая находка содержит", "миграц", "индекс", "идемпот", "таймзон", "стектрейс", "сломает текущих", "go.mod", "генератор", "nullable"]) {
 		assert(text.includes(needle), `в чеклисте нет про ${needle}`);
 	}
 });
 
-check("refactor: манифест, делегирование метода, сохранение поведения", () => {
+check("refactor: манифест, self-contained метод, сохранение поведения", () => {
 	const skills = JSON.parse(read("package.json")).pi.skills;
 	assert(skills.includes("skills/refactor"), "refactor нет в pi.skills");
+	assert(skills.includes("skills/repo-audit"), "repo-audit нет в pi.skills");
 	assert(existsSync(join(repo, "skills", "refactor", "SKILL.md")), "нет skills/refactor/SKILL.md");
 	const meta = frontmatter(read("skills", "refactor", "SKILL.md"));
 	assert(meta.name === "refactor", `name=${meta.name}`);
 	assert((meta.description || "").length > 60, "description слишком короткий для роутинга");
 	const text = skillText("refactor");
-	// метод и формат находок живут в ponytail-review — здесь только специфика правки готового кода
-	assert(text.includes("ponytail-review"), "нет ссылки на ponytail-review");
-	assert(text.includes("ponytail-audit"), "нет роутинга на ponytail-audit для репы целиком");
+	assert(!text.includes("/skill:repo-audit"), "refactor содержит автоматический slash-вызов");
 	for (const needle of [
+		"Область и метод", "concrete case", "Must fix", "Not checked", "Verdict", "20 находок", "Каждая находка содержит", "мёртвый код", "неиспользуемые внутренние опции", "приватные экспорты", "публичные экспорты не удалять", "дубли хелперов", "YAGNI", "near-copies", "раздутые функции", "stdlib", "разбивай функцию",
 		"до** первой правки", // поведение фиксируется прогоном до правки
 		"текущее поведение", // при отсутствии покрытия сначала characterization-тест
 		"два прогона", // аудит AI-шума и чистка раздельно

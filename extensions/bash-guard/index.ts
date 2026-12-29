@@ -39,7 +39,7 @@ const _isSubagent = IS_SUBAGENT;
 //   (терминалы переназначают его по теме, часто он выглядит коричнево-оранжевым).
 // - NBSP (U+00A0) внутри предупреждения, потому что sanitizeStatusText в футере
 //   схлопывает повторяющиеся ASCII-пробелы через / +/g.
-// "z-" в начале ключа — бейдж после иконок graft/ponytail (футер сортирует ключи по localeCompare: цифры/символы — ПЕРЕД буквами)
+// "z-" в начале ключа — бейдж после иконок graft/другие расширения (футер сортирует ключи по localeCompare: цифры/символы — ПЕРЕД буквами)
 const BASH_GUARD_STATUS_KEY = " z-bash-guard";
 
 export default function (pi: ExtensionAPI) {
