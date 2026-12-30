@@ -146,7 +146,7 @@ export async function finishSubagent(r: RunningSubagent, sidecar: ExitSidecar | 
  */
 const RECENT_KEY = Symbol.for("pi.subagents.recent");
 export const recent: SubagentResultDetails[] =
-	((globalThis as unknown as Record<symbol, unknown>)[RECENT_KEY] ??= [] as SubagentResultDetails[]);
+	((globalThis as unknown as Record<symbol, SubagentResultDetails[] | undefined>)[RECENT_KEY] ??= []);
 
 export const RECENT_CAP = 20;
 

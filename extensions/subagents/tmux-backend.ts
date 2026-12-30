@@ -44,8 +44,9 @@ export function createTmuxBackend(options: TmuxBackendOptions = {}): MuxBackend 
 			}
 		},
 
-		async createSurface({ name }) {
-			if (!env.TMUX || !sourcePane) {
+		async createSurface({ name, sourcePane: override }: { name: string; sourcePane?: string }) {
+			const targetPane = override ?? sourcePane;
+			if (!env.TMUX || !targetPane) {
 				throw new Error(
 					"Subagents require pi to run inside tmux. Start pi with: tmux new -A -s pi 'pi'",
 				);
@@ -55,7 +56,7 @@ export function createTmuxBackend(options: TmuxBackendOptions = {}): MuxBackend 
 				"-d",
 				"-h",
 				"-t",
-				sourcePane,
+				targetPane,
 				"-P",
 				"-F",
 				"#{window_id} #{pane_id}",
@@ -83,7 +84,12 @@ export function createTmuxBackend(options: TmuxBackendOptions = {}): MuxBackend 
 			// Launch is always a pre-built script file: zero shell quoting,
 			// and the artifact remains on disk for debugging.
 			tmux("send-keys", "-t", surface.target, "-l", `bash ${scriptPath}`);
-			tmux("send-keys", "-t", surface.target, "Enter");
+			tmux("send-keys", "-t", surface.target, "C-m");
+		},
+
+		async sendText(surface, text) {
+			tmux("send-keys", "-t", surface.target, "-l", text.replace(/\n/g, " "));
+			tmux("send-keys", "-t", surface.target, "C-m");
 		},
 
 		async sendEscape(surface) {

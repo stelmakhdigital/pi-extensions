@@ -328,7 +328,10 @@ await check("tmux: sendCommand / sendEscape / close / captureTail", async () => 
 	const s = { kind: "pane", target: "%42" };
 	await be.sendCommand(s, "/tmp/a b.sh");
 	assert(calls[calls.length - 2].join(" ") === 'send-keys -t %42 -l bash /tmp/a b.sh', "send-keys -l: " + calls[calls.length - 2].join(" "));
-	assert(calls[calls.length - 1].join(" ") === "send-keys -t %42 Enter", "Enter");
+	assert(calls[calls.length - 1].join(" ") === "send-keys -t %42 C-m", "C-m");
+	await be.sendText(s, "line1\nline2");
+	assert(calls[calls.length - 2].join(" ") === "send-keys -t %42 -l line1 line2", "sendText replaces newlines for TUI input");
+	assert(calls[calls.length - 1].join(" ") === "send-keys -t %42 C-m", "sendText C-m");
 	await be.sendEscape(s);
 	assert(calls[calls.length - 1].join(" ") === "send-keys -t %42 Escape", "Escape");
 	assert(await be.isAlive(s) === true, "alive");

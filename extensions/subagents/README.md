@@ -65,6 +65,14 @@ live-статус в виджете, автоматический возврат
 агенту родительские инструменты доступны, и он может спавнить собственных
 субагентов (их результаты приходят в сессию этого агента, а не в корневую).
 
+## Общий супервизор для других пакетов
+
+`extensions/subagents/supervisor.ts` exports `createSubagentSupervisor` — программный API без slash commands. Он объединяет lifecycle и inventory для `rpc`, persistent `tmux` и one-shot `headless` transports. `pi-commander` uses this API through its `pi-extensions` dependency; pipeline state, done-files and conductor lock remain in Commander.
+
+- RPC backend runs persistent `pi --mode rpc` with strict JSONL, `get_state`, prompt dispositions and agent/tool events. It does not load `child.ts` or its auto-exit contract.
+- `headless` is one-shot only. Persistent pipeline agents must use `rpc` or `tmux`.
+- Instance records are stored per agent in `<cwd>/.pi/subagents/instances/<id>.json`; recovery never silently duplicates a live process.
+
 ## Команды
 
 ```

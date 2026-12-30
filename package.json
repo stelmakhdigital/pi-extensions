@@ -1,6 +1,6 @@
 {
   "name": "pi-extensions",
-  "version": "0.9.3",
+  "version": "0.10.0",
   "description": "Коллекция небольших расширений для pi (git-пакет: устанавливай целиком или по отдельности через фильтры)",
   "keywords": [
     "pi-package"

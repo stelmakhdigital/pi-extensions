@@ -24,9 +24,10 @@ export interface MuxProbe {
 export interface MuxBackend {
 	id: BackendId;
 	probe(): Promise<MuxProbe>;
-	createSurface(opts: { name: string }): Promise<SurfaceRef>;
+	createSurface(opts: { name: string; sourcePane?: string }): Promise<SurfaceRef>;
 	/** Type a pre-built launch script path into the surface and press Enter. */
 	sendCommand(surface: SurfaceRef, scriptPath: string): Promise<void>;
+	sendText?(surface: SurfaceRef, text: string): Promise<void>;
 	sendEscape(surface: SurfaceRef): Promise<void>;
 	isAlive(surface: SurfaceRef): Promise<boolean>;
 	captureTail(surface: SurfaceRef, lines?: number): Promise<string>;

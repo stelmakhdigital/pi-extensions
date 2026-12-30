@@ -33,7 +33,7 @@ export function defaultLogPath(scriptPath: string): string {
  */
 const LOG_KEY = Symbol.for("pi.subagents.headlessLogs");
 const LOG_BY_TARGET: Map<string, string> =
-	((globalThis as unknown as Record<symbol, unknown>)[LOG_KEY] ??= new Map<string, string>());
+	((globalThis as unknown as Record<symbol, Map<string, string> | undefined>)[LOG_KEY] ??= new Map<string, string>());
 
 /** Signal 0 liveness: EPERM = foreign pid, but alive (same contract as orphans.pidAlive). */
 function pidAlive(pid: number, kill: KillFn): boolean {
@@ -125,6 +125,10 @@ export function createHeadlessBackend(options: HeadlessBackendOptions = {}): Mux
 					closeSync(lfd);
 				} catch {}
 			});
+		},
+
+		async sendText() {
+			throw new Error("headless agents are one-shot; follow-up messages require rpc or tmux");
 		},
 
 		async sendEscape(surface) {

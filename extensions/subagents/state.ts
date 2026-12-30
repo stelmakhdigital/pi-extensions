@@ -51,7 +51,7 @@ export function getBackend(id: BackendId): MuxBackend {
  * auto = tmux when pi runs inside tmux, headless otherwise.
  */
 export function ensureBackend(): MuxBackend {
-	const surface = configRef?.tmux.surface ?? "auto";
+	const surface = configRef?.surface ?? "auto";
 	if (surface === "headless") return getBackend("headless");
 	if (surface === "tmux") return getBackend("tmux");
 	return getBackend(process.env.TMUX ? "tmux" : "headless");
@@ -65,7 +65,7 @@ export function ensureBackend(): MuxBackend {
  */
 const RUNNING_KEY = Symbol.for("pi.subagents.running");
 export const running: Map<string, RunningSubagent> =
-	((globalThis as unknown as Record<symbol, unknown>)[RUNNING_KEY] ??= new Map<string, RunningSubagent>());
+	((globalThis as unknown as Record<symbol, Map<string, RunningSubagent> | undefined>)[RUNNING_KEY] ??= new Map<string, RunningSubagent>());
 
 /** Каталог артефактов текущей сессии (следы/скрипты/снимки детей). */
 export function artifactDir(): string | undefined {

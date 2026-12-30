@@ -74,6 +74,13 @@ export async function waitForShellReady(
 
 export interface SpawnParams {
 	task: string;
+	transport?: "rpc" | "tmux" | "headless";
+	persistent?: boolean;
+	childProtocol?: "subagents" | "none";
+	childExtensions?: "none" | "all";
+	managed?: boolean;
+	pane?: string;
+	id?: string;
 	name?: string;
 	agent?: string;
 	fork?: boolean;
@@ -93,7 +100,7 @@ export interface SpawnParams {
 }
 
 export type SpawnOutcome =
-	| { ok: true; id: string; name: string; sessionFile: string; surface: string; worktree?: { path: string; branch: string } }
+	| { ok: true; id: string; name: string; sessionFile: string; surface: string; transport?: "rpc" | "tmux" | "headless"; sessionDir?: string; pid?: number; worktree?: { path: string; branch: string } }
 	| { ok: false; error: string; code?: "disabled" | "backend" | "limit" | "unknown-agent" | "no-session" | "no-session-file" | "worktree" | "error" };
 
 /**
@@ -167,6 +174,8 @@ export function buildLaunchScript(opts: {
 	childSessionFile: string;
 	resumeMessage?: string;
 	autoExit: boolean;
+	childProtocol?: "subagents" | "none";
+	agentName?: string;
 	childExtensions?: "none" | "all";
 	/** Headless children watch this pid and exit when it dies (no pane to keep them);
 	 *  tmux children intentionally survive a parent crash, so the var stays unset there. */
@@ -182,7 +191,8 @@ export function buildLaunchScript(opts: {
 		.map((s) => s.trim())
 		.filter(Boolean);
 
-	const parts: string[] = ["pi", "--session", childSessionFile, "-e", CHILD_SCRIPT];
+	const parts: string[] = ["pi", "--session", childSessionFile];
+	if (opts.childProtocol !== "none") parts.push("-e", CHILD_SCRIPT);
 	if (opts.print) parts.push("--print");
 	// Deterministic child environment: global extensions can block the child
 	// (trust dialogs, interactive prompts) and are a recursion surface. Switch
@@ -190,7 +200,7 @@ export function buildLaunchScript(opts: {
 	if (opts.childExtensions !== "all") parts.push("--no-extensions");
 	// Opt-in recursive spawning: the child loads the parent extension back and
 	// keeps the spawning tools (guard env lets the extension register them).
-	const spawning = def?.spawning === true;
+	const spawning = opts.childProtocol !== "none" && def?.spawning === true;
 	if (spawning) parts.push("-e", PARENT_SCRIPT);
 	if (model) parts.push("--model", model);
 	const allowlist = buildChildToolAllowlist(def, params.tools, { spawning });
@@ -212,16 +222,21 @@ export function buildLaunchScript(opts: {
 	const quoted = parts.map((p) => (p.includes(" ") ? quote(p) : p)).join(" ");
 	// PI_CMDER_ROLE=agent — дочерняя панель не должна претендовать на роль conductor'а проекта (лок .pi/pipeline/conductor.lock в pi-commander).
 	const envPrefix = [
-		`PI_SUBAGENTS_CHILD_ID=${r.id}`,
-		`PI_SUBAGENTS_ACTIVITY_FILE=${quote(r.activityFile)}`,
-		`PI_SUBAGENTS_SESSION_FILE=${quote(r.sessionFile)}`,
-		`PI_SUBAGENTS_AUTO_EXIT=${autoExit ? "1" : "0"}`,
+		...(opts.childProtocol === "none" ? [] : [
+			`PI_SUBAGENTS_CHILD_ID=${r.id}`,
+			`PI_SUBAGENTS_ACTIVITY_FILE=${quote(r.activityFile)}`,
+			`PI_SUBAGENTS_SESSION_FILE=${quote(r.sessionFile)}`,
+			`PI_SUBAGENTS_AUTO_EXIT=${autoExit ? "1" : "0"}`,
+		]),
 		"PI_CMDER_ROLE=agent",
-		...(opts.parentPid ? [`PI_SUBAGENTS_PARENT_PID=${opts.parentPid}`] : []),
-		...(spawning ? ["PI_SUBAGENTS_SPAWNING=1"] : []),
-		// print-ребёнок не должен звать ctx.shutdown(): в --print это abort-путь,
-		// который сносит группу процессов до echo sentinel (child.ts читает флаг).
-		...(opts.print ? ["PI_SUBAGENTS_PRINT=1"] : []),
+		...(opts.agentName ? [`PI_CMDER_AGENT=${quote(opts.agentName)}`] : []),
+		...(opts.childProtocol === "none" ? [] : [
+			...(opts.parentPid ? [`PI_SUBAGENTS_PARENT_PID=${opts.parentPid}`] : []),
+			...(spawning ? ["PI_SUBAGENTS_SPAWNING=1"] : []),
+			// print-ребёнок не должен звать ctx.shutdown(): в --print это abort-путь,
+			// который сносит группу процессов до echo sentinel (child.ts читает флаг).
+			...(opts.print ? ["PI_SUBAGENTS_PRINT=1"] : []),
+		]),
 	].join(" ");
 
 	return [
@@ -242,6 +257,10 @@ export function isDisabledFlag(pi: ExtensionAPI): boolean {
 }
 
 export async function spawnAgentInternal(params: SpawnParams, pi: ExtensionAPI): Promise<SpawnOutcome> {
+	if (params.transport === "headless" && params.persistent === true)
+		return { ok: false, error: "headless is one-shot; use rpc or tmux for persistent agents", code: "error" };
+	if (params.transport === "rpc")
+		return { ok: false, error: "RPC transport is handled by createSubagentSupervisor", code: "error" };
 	const ctx = getCtx();
 	if (!ctx) return { ok: false, error: "Subagents are not ready yet (session not started).", code: "error" };
 	// Конфиг перечитывается на каждый спавн: watch-тик (единственный прежний
@@ -260,13 +279,14 @@ export async function spawnAgentInternal(params: SpawnParams, pi: ExtensionAPI):
 		return { ok: false, error: `Unknown agent "${params.agent}". Available: ${available}`, code: "unknown-agent" };
 	}
 
-	const autoExitEarly = def?.autoExit ?? true;
+	const autoExitEarly = params.transport === "headless" ? true : params.persistent === true ? false : def?.autoExit ?? true;
 	const interactiveEarly = params.interactive ?? def?.interactive ?? !autoExitEarly;
-	const sel = selectBackend({ surface: config.surface, interactive: interactiveEarly, inTmux: !!process.env.TMUX });
+	const surface = params.transport === "tmux" || params.transport === "headless" ? params.transport : config.surface;
+	const sel = selectBackend({ surface, interactive: interactiveEarly, inTmux: !!process.env.TMUX });
 	if (sel.warn) getCtx()?.ui.notify(`subagents: ${sel.warn}`, "warning");
 	const backend = getBackend(sel.backendId);
 
-	const probe = await backend.probe();
+	const probe = params.pane ? { ok: true } : await backend.probe();
 	if (!probe.ok) {
 		return {
 			ok: false,
@@ -319,9 +339,11 @@ export async function spawnAgentInternal(params: SpawnParams, pi: ExtensionAPI):
 			running.delete(stale.id);
 			hooks.updateWidget();
 		}
-		running.set(id, r);
-		hooks.startWatch();
-		hooks.updateWidget();
+		if (params.managed !== false) {
+			running.set(id, r);
+			hooks.startWatch();
+			hooks.updateWidget();
+		}
 		return launchChild(
 			r,
 			() =>
@@ -334,21 +356,23 @@ export async function spawnAgentInternal(params: SpawnParams, pi: ExtensionAPI):
 					childSessionFile: rp.sessionPath,
 					resumeMessage: rp.message,
 					autoExit: r.autoExit,
-					childExtensions: config.child?.extensions,
+					childProtocol: params.childProtocol,
+					agentName: params.name,
+					childExtensions: params.childExtensions ?? config.child?.extensions,
 					parentPid: sel.backendId === "headless" ? process.pid : undefined,
 					print: sel.backendId === "headless",
 				}),
-			{ backend, shellReadyMs: config.tmux.shellReadyMs },
+			{ backend, shellReadyMs: config.tmux.shellReadyMs, sourcePane: params.pane },
 		);
 	}
 
-	const id = newId();
+	const id = params.id ?? newId();
 	const name = params.name?.trim() || def?.name || "subagent";
 	let childCwd = resolveChildCwd(def, params.cwd, ctx.cwd);
 	const mode: SessionMode = resolveSessionMode(def, params.fork);
 	// Auto-exit is the default contract ("result is delivered automatically").
 	// Interactive agents (auto-exit: false) rely on agent_done instead.
-	const autoExit = def?.autoExit ?? true;
+	const autoExit = params.transport === "headless" ? true : params.persistent === true ? false : def?.autoExit ?? true;
 	const interactive = params.interactive ?? def?.interactive ?? !autoExit;
 
 	// Worktree spawn: fresh branch + sibling worktree from the repo root, the
@@ -412,17 +436,21 @@ export async function spawnAgentInternal(params: SpawnParams, pi: ExtensionAPI):
 
 	// Reserve the slot immediately (synchronously after the limit check) so that
 	// concurrent spawn calls cannot all pass the check against a stale count.
-	running.set(id, r);
-	hooks.startWatch();
-	hooks.updateWidget();
+	if (params.managed !== false) {
+		running.set(id, r);
+		hooks.startWatch();
+		hooks.updateWidget();
+	}
 
 	return launchChild(
 		r,
 		() => {
 			let systemPromptFile: string | undefined;
-			const systemPrompt = [def?.body || params.systemPrompt, autoExit ? FINAL_REPORT_PROMPT : COMPLETION_PROTOCOL_PROMPT]
-				.filter(Boolean)
-				.join("\n\n");
+			const systemPrompt = params.childProtocol === "none"
+				? (def?.body || params.systemPrompt)
+				: [def?.body || params.systemPrompt, autoExit ? FINAL_REPORT_PROMPT : COMPLETION_PROTOCOL_PROMPT]
+					.filter(Boolean)
+					.join("\n\n");
 			if (systemPrompt) {
 				systemPromptFile = join(dir, `${slugify(name)}-${id}.systemprompt.md`);
 				writeFileSync(systemPromptFile, systemPrompt, "utf8");
@@ -439,12 +467,14 @@ export async function spawnAgentInternal(params: SpawnParams, pi: ExtensionAPI):
 				systemPromptFile,
 				childSessionFile: session.file,
 				autoExit,
-				childExtensions: config.child?.extensions,
+				childProtocol: params.childProtocol,
+				agentName: params.name,
+				childExtensions: params.childExtensions ?? config.child?.extensions,
 				parentPid: sel.backendId === "headless" ? process.pid : undefined,
 				print: sel.backendId === "headless",
 			});
 		},
-		{ backend, unlinkOnSurfaceFail: session.file, shellReadyMs: config.tmux.shellReadyMs, onRollback: worktree && worktreeRoot ? () => removeWorktree(worktree!, worktreeRoot!) : undefined },
+		{ backend, unlinkOnSurfaceFail: session.file, shellReadyMs: config.tmux.shellReadyMs, sourcePane: params.pane, onRollback: worktree && worktreeRoot ? () => removeWorktree(worktree!, worktreeRoot!) : undefined },
 	);
 }
 
@@ -456,7 +486,7 @@ export async function spawnAgentInternal(params: SpawnParams, pi: ExtensionAPI):
 async function launchChild(
 	r: RunningSubagent,
 	buildScript: () => string,
-	opts: { backend: MuxBackend; unlinkOnSurfaceFail?: string; shellReadyMs: number; onRollback?: () => void },
+	opts: { backend: MuxBackend; unlinkOnSurfaceFail?: string; shellReadyMs: number; sourcePane?: string; onRollback?: () => void },
 ): Promise<SpawnOutcome> {
 	const rollback = () => {
 		running.delete(r.id);
@@ -465,7 +495,7 @@ async function launchChild(
 	};
 	let surface;
 	try {
-		surface = await opts.backend.createSurface({ name: r.name });
+		surface = await opts.backend.createSurface({ name: r.name, sourcePane: opts.sourcePane });
 	} catch (err) {
 		rollback();
 		if (opts.unlinkOnSurfaceFail) {
@@ -496,7 +526,17 @@ async function launchChild(
 		return { ok: false, error: `Failed to launch sub-agent: ${(err as Error).message}`, code: "error" };
 	}
 
-	return { ok: true, id: r.id, name: r.name, sessionFile: r.sessionFile, surface: surface.target, ...(r.worktree ? { worktree: r.worktree } : {}) };
+	return {
+		ok: true,
+		id: r.id,
+		name: r.name,
+		sessionFile: r.sessionFile,
+		surface: surface.target,
+		transport: r.backendId === "headless" ? "headless" : "tmux",
+		sessionDir: dirname(r.sessionFile),
+		...(r.backendId === "headless" && /^\d+$/.test(surface.target) ? { pid: Number(surface.target) } : {}),
+		...(r.worktree ? { worktree: r.worktree } : {}),
+	};
 }
 
 /** План resume: cwd из заголовка сессии (если жив), имя и режим auto-exit. */
