@@ -168,7 +168,8 @@ async function main() {
 	await sleep(1500);
 	const tail = T("capture-pane", "-p", "-t", child, "-S", "-30");
 	ck(/__SUBAGENT_EXIT_\d+/.test(tail), "в панели видно sentinel выхода: " + (tail.match(/__SUBAGENT_EXIT_\d+/)?.[0] ?? ""));
-	ck(paneCmd(child) === "zsh", `панель вернулась в shell (cmd=${paneCmd(child)}) — пока опёка не снята, уборщик обязан её щадить`);
+	const expectedShell = T("display-message", "-p", "#{default-shell}").split("/").pop() || "bash";
+	ck(paneCmd(child) === expectedShell, `панель вернулась в shell (cmd=${paneCmd(child)}, expected=${expectedShell}) — пока опёка не снята, уборщик обязан её щадить`);
 
 	// Родитель обязан сам заметить смерть sentinel-сканом (раз в 5 тиков) и снять опёку.
 	let finishedNote = false, steered = false;
